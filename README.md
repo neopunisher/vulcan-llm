@@ -1,3 +1,5 @@
+<p align="center"><img src=".github/banner.svg" alt="vulcan: LLM inference for one AMD R9 380" width="100%"></p>
+
 # vulcan
 
 LLM inference for one specific card, an AMD Radeon R9 380 (GCN, 4 GB), with
@@ -74,6 +76,32 @@ checks it against the CPU decoder in `src/qwen35.rs`.
 Not done: the probe weights of cev's adapter (no hidden-state access),
 images and audio, more than 26 options, and the Qwen3.5 / LFM2 decision models
 (`nimble-v3`, `kev`, `d3`, `d1`, ...) that need new architectures.
+
+## Speed
+
+Same card (R9 380, RADV), same file (Llama-3.2-3B-Instruct Q4_K_M), one process
+on the GPU at a time, greedy, 512-token prompt and 128 generated tokens.
+vulcan: `vulcan bench <model> -p 512 -n 128`. llama.cpp: its Vulkan backend
+(`llama-server`, `-ngl 99`, build c5023daf6 from Nov 2025), read from the
+`timings` of `/completion`.
+
+| | prompt | generation |
+|---|---:|---:|
+| llama.cpp (Vulkan) | 278 tok/s | 41.3 tok/s |
+| vulcan | 311 tok/s | 52.5 tok/s |
+| | +12% | **+27%** |
+
+Two vulcan runs agreed within 0.5%, three llama.cpp runs within 1.5%. The
+llama.cpp build is old, so a current one may close part of the gap. Generation
+is memory-bound: vulcan's matmul reaches about 165 GB/s of the card's 182.
+
+Other numbers, no llama.cpp comparison (it cannot load these):
+
+- Qwen3.5 kev 0.8B (Q8_0): 1021 tok/s prompt, 106 tok/s generation.
+- `POST /v1/systemone`, three questions about one ticket on Llama-3.2-3B:
+  0.56 s with `"debias": "none"` and 1.2 s with the default `full`
+  (about 4 option rotations per question). Each rotation is its own forward
+  pass over a short suffix, so this is prefill-bound and not yet optimised.
 
 ## Supported
 
