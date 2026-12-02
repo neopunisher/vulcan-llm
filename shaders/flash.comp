@@ -1,0 +1,109 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Flash-decode attention: scores, online softmax and the weighted sum of V in
+// one pass over the cache. One wave per (position split, kv head, token); the
+// wave serves all R query heads of its GQA group, so each K/V row is read once
+// per group instead of once per head, and nothing goes through a score buffer.
+//
+// Per 64-position tile:  lane = position  for Q.K (tiled K cache, coalesced),
+//                        lane = dim pair  for P.V (row-major V cache, coalesced),
+// with the probabilities handed over through LDS.
+//
+// n_splits == 1: writes the normalised output to O[t][h][HD].
+// otherwise:     writes unnormalised partials to O[split][t][h][HD] and (max, sum)
+//                to ML[split][t][h][2] for flash_combine.comp.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint R = 1;    // query heads per kv head
+layout(constant_id = 1) const uint HD = 128; // head dimension (multiple of 8, <= 256)
+const uint PPL = (HD / 2u + 63u) / 64u;      // dimension pairs per lane
+const float NEG = -1.0e30;
+
+layout(set = 0, binding = 0) readonly restrict buffer Q { vec4 q[]; };
+layout(set = 0, binding = 1) readonly restrict buffer K { uvec4 k[]; };
+layout(set = 0, binding = 2) readonly restrict buffer V { uint v[]; };
+layout(set = 0, binding = 3) writeonly restrict buffer O { vec2 o_out[]; };
+layout(set = 0, binding = 4) writeonly restrict buffer ML { vec2 ml_out[]; };
+layout(push_constant) uniform P { uint n_head; uint pos0; uint n_ctx; uint n_splits; uint n_tok; uint window; float scale; };
+
+shared float p_sh[R][64];
+
+void main() {
+    uint split = gl_WorkGroupID.x;
+    uint kvh = gl_WorkGroupID.y;
+    uint t = gl_WorkGroupID.z;
+    uint lane = gl_LocalInvocationID.x;
+
+    // visible positions of token t: [lo, n), causal and optionally windowed
+    uint n = pos0 + t + 1u;
+    uint lo = n > window ? n - window : 0u;
+    uint len = (n - lo + n_splits - 1u) / n_splits;
+    uint start = min(lo + split * len, n);
+    uint end = min(start + len, n);
+
+    uint q0 = (t * n_head + kvh * R) * (HD / 4u);
+    uint tiles = n_ctx / 64u;
+    uint vbase = kvh * n_ctx;
+
+    float m[R], l[R];
+    vec2 o[R][PPL];
+    for (uint r = 0; r < R; r++) {
+        m[r] = NEG;
+        l[r] = 0.0;
+        for (uint c = 0; c < PPL; c++) o[r][c] = vec2(0.0);
+    }
+
+    for (uint p0 = start; p0 < end; p0 += 64u) {
+        uint pos = p0 + lane;
+        bool valid = pos < end;
+        float acc[R];
+        for (uint r = 0; r < R; r++) acc[r] = 0.0;
+        if (valid) {
+            // K cache: [kv head][pos/64][uvec4 v][pos%64]
+            uint base = (kvh * tiles + pos / 64u) * (HD / 8u) * 64u + pos % 64u;
+            for (uint vi = 0; vi < HD / 8u; vi++) {
+                uvec4 u = k[base + vi * 64u];
+                vec4 a = vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+                vec4 b = vec4(unpackHalf2x16(u.z), unpackHalf2x16(u.w));
+                for (uint r = 0; r < R; r++) {
+                    uint i = q0 + r * (HD / 4u) + 2u * vi;
+                    acc[r] += dot(a, q[i]) + dot(b, q[i + 1u]);
+                }
+            }
+        }
+        for (uint r = 0; r < R; r++) {
+            float s = valid ? acc[r] * scale : NEG;
+            float mn = max(m[r], subgroupMax(s));
+            float corr = exp(m[r] - mn);
+            float p = valid ? exp(s - mn) : 0.0;
+            l[r] = l[r] * corr + subgroupAdd(p);
+            m[r] = mn;
+            p_sh[r][lane] = p;
+            for (uint c = 0; c < PPL; c++) o[r][c] *= corr;
+        }
+        barrier();
+        uint cnt = min(64u, end - p0);
+        for (uint j = 0; j < cnt; j++) {
+            uint row = (vbase + p0 + j) * (HD / 2u);
+            for (uint c = 0; c < PPL; c++) {
+                uint pair = lane + 64u * c;
+                if (pair < HD / 2u) {
+                    vec2 vv = unpackHalf2x16(v[row + pair]);
+                    for (uint r = 0; r < R; r++) o[r][c] += p_sh[r][j] * vv;
+                }
+            }
+        }
+        barrier();
+    }
+
+    for (uint r = 0; r < R; r++) {
+        uint h = kvh * R + r;
+        uint slot = (split * n_tok + t) * n_head + h;
+        // n_splits == 1 always has positions, so l > 0 there
+        float inv = n_splits == 1u ? 1.0 / l[r] : 1.0;
+        for (uint c = 0; c < PPL; c++) {
+            uint pair = lane + 64u * c;
+            if (pair < HD / 2u) o_out[slot * (HD / 2u) + pair] = o[r][c] * inv;
+        }
+        if (n_splits > 1u && lane == 0u) ml_out[slot] = vec2(m[r], l[r]);
+    }
+}

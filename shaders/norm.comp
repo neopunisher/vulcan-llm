@@ -1,0 +1,33 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// RMSNorm, or LayerNorm with bias. One wave per vector (workgroup == subgroup).
+// x and y may be the same buffer.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer W { vec4 w[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { vec4 y[]; };
+layout(set = 0, binding = 3) readonly buffer B { vec4 bias[]; };
+layout(push_constant) uniform P { uint n4; uint src_vec; float eps; uint layer; };
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    uint in0 = (src_vec + t) * n4;
+    float count = float(n4 * 4u);
+    float mean = 0.0;
+    if (layer != 0u) {
+        float m = 0.0;
+        for (uint i = lane; i < n4; i += 64u) m += dot(x[in0 + i], vec4(1.0));
+        mean = subgroupAdd(m) / count;
+    }
+    float s = 0.0;
+    for (uint i = lane; i < n4; i += 64u) {
+        vec4 v = x[in0 + i] - mean;
+        s += dot(v, v);
+    }
+    float r = inversesqrt(subgroupAdd(s) / count + eps);
+    for (uint i = lane; i < n4; i += 64u) {
+        vec4 v = (x[in0 + i] - mean) * r * w[i];
+        if (layer != 0u) v += bias[i];
+        y[t * n4 + i] = v;
+    }
+}

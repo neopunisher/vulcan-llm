@@ -1,0 +1,60 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Fused residual step, one workgroup (4 waves) per token:
+//   h  += scale * sum over slices of part     (the sliced matmul's partial sums)
+//   hn  = norm(h) * w (+ bias)                (RMSNorm, or LayerNorm when layer_norm)
+// Replaces reduce -> elementwise add -> norm, i.e. two barriers and two dispatches,
+// and the old one-wave norm, which was latency-bound.
+layout(local_size_x = 256) in;
+const uint MAXV = 8; // vec4s per thread: widths up to 8192
+layout(set = 0, binding = 0) readonly restrict buffer Part { vec4 part[]; };
+layout(set = 0, binding = 1) restrict buffer H { vec4 h[]; };
+layout(set = 0, binding = 2) readonly restrict buffer W { vec4 w[]; };
+layout(set = 0, binding = 3) readonly restrict buffer B { vec4 bias[]; };
+layout(set = 0, binding = 4) writeonly restrict buffer HN { vec4 hn[]; };
+layout(push_constant) uniform P { uint n4; uint n_slices; uint n_tok; float eps; uint layer_norm; float scale; };
+
+shared float red[4];
+
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = v;
+    barrier();
+    float s = red[0] + red[1] + red[2] + red[3];
+    barrier();
+    return s;
+}
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    vec4 v[MAXV];
+    float sum = 0.0;
+    for (uint k = 0; k < MAXV; k++) {
+        uint i = lane + k * 256u;
+        if (i >= n4) break;
+        // same order as reduce.comp then elt mode 0: s = sum(slices); h + scale * s
+        vec4 s = vec4(0.0);
+        for (uint sl = 0; sl < n_slices; sl++) s += part[(sl * n_tok + t) * n4 + i];
+        vec4 x = h[t * n4 + i] + scale * s;
+        h[t * n4 + i] = x;
+        v[k] = x;
+        sum += dot(x, vec4(1.0));
+    }
+    float count = float(n4 * 4u);
+    float mean = layer_norm != 0u ? wg_sum(sum) / count : 0.0;
+    float sq = 0.0;
+    for (uint k = 0; k < MAXV; k++) {
+        if (lane + k * 256u >= n4) break;
+        vec4 d = v[k] - mean;
+        sq += dot(d, d);
+    }
+    float r = inversesqrt(wg_sum(sq) / count + eps);
+    for (uint k = 0; k < MAXV; k++) {
+        uint i = lane + k * 256u;
+        if (i >= n4) break;
+        vec4 y = (v[k] - mean) * r * w[i];
+        if (layer_norm != 0u) y += bias[i];
+        hn[t * n4 + i] = y;
+    }
+}

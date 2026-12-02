@@ -1,0 +1,15 @@
+#version 450
+// Gated attention's query projection yields, per head, [q (hd) | gate (hd)].
+// Split it into q and gate, each [tok][head][hd].
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer I { float qg[]; };
+layout(set = 0, binding = 1) writeonly buffer Q { float q[]; };
+layout(set = 0, binding = 2) writeonly buffer G { float g[]; };
+layout(push_constant) uniform P { uint total; uint hd; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= total) return;
+    uint head = i / hd, d = i % hd;
+    q[i] = qg[head * 2u * hd + d];
+    g[i] = qg[head * 2u * hd + hd + d];
+}

@@ -1,0 +1,18 @@
+#version 450
+// Mixture-of-experts router, part 1: each wave dots one slice of the token's
+// activations with every expert's gate vector. reduce.comp sums the slices.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint NE = 40;
+layout(set = 0, binding = 0) readonly restrict buffer G { vec4 g[]; }; // [expert][n4]
+layout(set = 0, binding = 1) readonly restrict buffer X { vec4 x[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer O { float o[]; };
+layout(push_constant) uniform P { uint n4; uint len; uint n_tok; };
+void main() {
+    uint chunk = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint e = gl_LocalInvocationID.x;
+    if (e >= NE) return;
+    float s = 0.0;
+    for (uint i = chunk * len; i < min((chunk + 1u) * len, n4); i++) s += dot(g[e * n4 + i], x[t * n4 + i]);
+    o[(chunk * n_tok + t) * NE + e] = s;
+}

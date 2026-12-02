@@ -1,0 +1,18 @@
+#version 450
+// For batched expert matmuls: list, per expert, the (token, slot) entries that
+// chose it. One wave, one lane per expert.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint NE = 40;
+layout(constant_id = 1) const uint CAP = 32; // entries per expert (one per token)
+layout(set = 0, binding = 0) readonly restrict buffer I { uint ids[]; };
+layout(set = 0, binding = 1) writeonly restrict buffer C { uint count[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer L { uint list[]; };
+layout(push_constant) uniform P { uint n_entries; };
+void main() {
+    uint e = gl_LocalInvocationID.x;
+    if (e >= NE) return;
+    uint c = 0;
+    for (uint s = 0; s < n_entries; s++)
+        if (ids[s] == e) list[e * CAP + c++] = s;
+    count[e] = c;
+}

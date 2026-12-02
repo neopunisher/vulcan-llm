@@ -1,0 +1,117 @@
+# vulcan
+
+LLM inference for one specific card, an AMD Radeon R9 380 (GCN, 4 GB), with
+hand-written Vulkan compute shaders. No ggml, no llama.cpp at run time.
+
+```bash
+cargo build --release
+```
+
+```bash
+./target/release/vulcan run Llama-3.2-3B "Why is the sky blue?"
+```
+
+```bash
+./target/release/vulcan serve Llama-3.2-3B
+```
+
+A model argument is a GGUF path or part of a file name in `$VULCAN_MODELS`
+(default `/mnt/seagate/Code/models`).
+
+| Command | Does |
+|---------|------|
+| `run <model> [prompt]` | one answer, or a chat when no prompt is given (`--raw`, `--temp`, `-n`, `--seed`) |
+| `serve <model>` | HTTP API (default `127.0.0.1:11434`, `--addr`): Ollama-style `/api/generate`, `/api/chat`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, and OpenAI-style `/v1/chat/completions` (streamed or not), `/v1/models`, `/health` as llama-server serves them. `<model>` loads at start under `--alias`; every other GGUF in its folder (or `$VULCAN_MODELS`) is listed by lower-case file name and swapped in when a request names it, one resident at a time |
+| `bench <model>` | prompt and generation speed (`--profile` for GPU time per kernel) |
+| `matbench <model>` | single-token matmul bandwidth per matrix and slice count |
+| `selftest <model>` | GPU matrix kernels against a CPU reference decoder |
+| `tokenize <model> <text>` | token ids |
+
+`-c` sets the context length (default 2048). `--vram-limit` caps VRAM use.
+
+When a model does not fit in VRAM (Llama 3.1 8B, DeepSeek-R1 7B), the FFN
+weights of the last layers go to system RAM and the CPU computes them during
+generation (AVX2, all cores, `src/cpu.rs`); DDR4 gives the CPU ~30 GB/s where
+the GPU gets ~10 GB/s over PCIe. Prompt batches still run those layers on the
+GPU, reading the same copy. `--gpu-only` turns this off.
+
+## Decisions (`/v1/systemone`)
+
+Typed answers, not text: Jev / System One's wire format (`noul`, `choice`,
+`score` questions over a `state`), plus cev's additions. The model never
+generates; each question is a chat prompt listing its options under one-token
+codes (A, B, ...) and the answer is the next-token logits over those codes. The
+state is the shared prompt prefix, so the KV cache serves it to every question.
+
+```bash
+curl -s localhost:11434/v1/systemone -d '{
+  "state": {"ticket": "The app crashes when I tap Log in"},
+  "questions": {
+    "team": {"type": "choice", "instructions": "Which team?", "criteria": {"billing": "Payments", "tech": "Bugs and crashes"}},
+    "refund": {"type": "noul", "instructions": "Is a refund requested?"},
+    "severity": {"type": "score", "instructions": "How severe?", "criteria": ["Cosmetic", "Degraded", "Blocking"]}}}'
+```
+
+| Route | |
+|-------|-|
+| `POST /v1/systemone` | decide. Extras: `model`, `task` per question, `namespace`, `no_store`, `debias` (`none`/`calibrate`/`permute`/`full`, default `full`); response adds `request_id`, `latency_ms`, `x_cev.decision_id` |
+| `POST /v1/feedback` | `{decision_id \| request_id+question_id, label?, weight?, comment?, metadata?}` |
+| `POST /v1/examples` | decide, then learn from `labels` |
+| `GET /v1/decisions[/{id}]`, `/v1/tasks[/{task}]`, `/v1/stats`, `/v1/export` | log, adapter status, NDJSON training rows; `DELETE /v1/tasks/{task}` drops an adapter |
+
+Debiasing (contextual calibration against "N/A" evidence, plus cyclic option
+rotations) is cev's. Online adapters (`z' = z·e^-τ + b` per namespace and task)
+are served only once they beat the base answers prequentially. Decisions and
+labels append to `$VULCAN_DECISION_LOG` (default
+`~/.local/share/vulcan/decisions.ndjson`, `off` for memory only) and are replayed
+at start. With a Qwen3.5 decision GGUF from the Ollama registry (`kev:0.8b-q8_0`, saved
+under `$VULCAN_MODELS`), `/v1/systemone` uses the model's own readout instead
+of option codes: kev's pointer head over `<|box_end|>` and `<|fim_suffix|>`
+hidden states (`src/kev.rs`), with no debiasing. Qwen3.5 runs on the GPU
+(`conv`, `delta` shaders; Q8_0 weights); `vulcan qwen35 cmp <model> <text>`
+checks it against the CPU decoder in `src/qwen35.rs`.
+
+Not done: the probe weights of cev's adapter (no hidden-state access),
+images and audio, more than 26 options, and the Qwen3.5 / LFM2 decision models
+(`nimble-v3`, `kev`, `d3`, `d1`, ...) that need new architectures.
+
+## Supported
+
+- Architectures: `llama`, `qwen2`, `qwen3`, `phi3`, `gemma3` (text only),
+  `nemotron`, `granitemoe`.
+- Weights: `Q4_K`, `Q6_K`, `Q4_0` matrices, `F32` vectors.
+- Tokenizers: byte-level BPE (Llama 3, Qwen2, Granite) and SentencePiece.
+
+Anything else is rejected at load time with the reason.
+
+## Design
+
+- **One wave per 64 rows.** Weights are repacked at load (`src/repack.rs`, no
+  requantization) so a 64-lane wave reads its blocks as one contiguous burst,
+  while activations are read once per wave through the scalar cache.
+- **Single token and batch kernels.** Generation is limited by memory bandwidth;
+  prompt processing is limited by arithmetic, so up to 32 tokens share each
+  weight read. Narrow matrices are cut into column slices to keep all 28 CUs busy.
+- **Mixture of experts** is routed on the GPU. A prompt batch groups tokens by
+  expert so each expert's weights are read once per group.
+- **KV cache** is f16 in VRAM, laid out per attention kernel.
+- **Flash-decode attention** (`shaders/flash.comp`): scores, online softmax and
+  the weighted sum of V in one pass, one wave per (position split, KV head,
+  token) serving every query head of its GQA group, so each cached row is read
+  once per group. Long contexts are split across waves and merged by
+  `flash_combine.comp`.
+- **Fused residual + norm** (`shaders/addnorm.comp`): the sliced matmul's
+  partial sums, the residual add and the next RMSNorm/LayerNorm in one
+  dispatch, since each barrier-separated stage costs the GPU ~10 µs of idle.
+
+## Limits
+
+- No tool calls or JSON-schema output (llama-server without `--jinja` has neither).
+
+- One request at a time, one model resident at a time. Swapping costs the load
+  time: 2–6 s from the page cache, disk speed otherwise (~20 s per 2 GB from
+  the USB Seagate).
+- The server has no authentication. It rejects browser requests from non-local
+  origins; keep it bound to localhost.
+- Output matches llama.cpp token for token on the test prompts, except where two
+  tokens are within rounding error of each other.

@@ -1,0 +1,1446 @@
+//! Transformer forward pass on one GCN GPU. All activations are f32 with shape
+//! [batch][width]; the KV cache is f16 in VRAM.
+
+use crate::arch::{Arch, Family, Ffn};
+use crate::gguf::{GgmlType, Gguf, TensorInfo};
+use crate::repack::{self, Fmt};
+use crate::vk::{BufRange, Buffer, Gpu, Kernel, Mem, Rec, MAX_TIMESTAMPS};
+use anyhow::{bail, ensure, Context, Result};
+use ash::vk;
+use std::collections::BTreeMap;
+
+/// Prompt tokens evaluated per submission.
+pub const N_BATCH: usize = 32;
+/// Matmul pipeline widths; a chunk uses the smallest one that holds it.
+const WIDTHS: [usize; 5] = [1, 4, 8, 16, N_BATCH];
+const MAX_ATTN_SLICES: usize = 16;
+/// Tokens that share one read of an expert's weights.
+const MOE_GROUP: usize = 4;
+
+macro_rules! spv {
+    ($n:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $n, ".spv"))
+    };
+}
+
+pub struct Matrix {
+    buf: Buffer,
+    pub fmt: Fmt,
+    pub rows: usize,
+    pub cols: usize,
+    /// rows were reordered for RoPE
+    permuted: bool,
+    name: String,
+    /// in CPU-cached system RAM: the CPU computes it for single tokens
+    cpu: bool,
+}
+
+impl Matrix {
+    /// The packed weights, for the CPU kernel. Only for `cpu` matrices.
+    fn host_bytes(&self) -> &[u8] {
+        assert!(self.cpu && !self.buf.ptr.is_null());
+        unsafe { std::slice::from_raw_parts(self.buf.ptr, repack::packed_bytes(self.fmt, self.rows, self.cols)) }
+    }
+}
+
+struct Norm {
+    w: Buffer,
+    bias: Option<Buffer>,
+}
+
+/// All experts of one projection, packed back to back.
+struct Experts {
+    buf: Buffer,
+    fmt: Fmt,
+    rows: usize,
+    cols: usize,
+    /// uvec4s per expert
+    stride: usize,
+}
+
+enum FeedForward {
+    Gated { gate: Matrix, up: Matrix, down: Matrix },
+    Plain { up: Matrix, down: Matrix },
+    Experts { router: Buffer, gate: Experts, up: Experts, down: Experts },
+}
+
+struct AttnW {
+    qkv: [Matrix; 3],
+    /// added after Q, K and V
+    bias: Option<[Buffer; 3]>,
+    /// per-head normalisation of Q and K
+    qk_norm: Option<[Buffer; 2]>,
+    wo: Matrix,
+    kc: Buffer,
+    vc: Buffer,
+}
+
+/// Gated DeltaNet layer (Qwen3.5): projections, causal conv, delta-rule state.
+struct DeltaW {
+    qkv: Matrix,
+    z: Matrix,
+    alpha: Matrix,
+    beta: Matrix,
+    out: Matrix,
+    conv: Buffer,
+    a: Buffer,
+    dt: Buffer,
+    norm: Buffer,
+    /// last conv_k-1 inputs per channel, and the (dk x dv) state per value head
+    conv_state: Buffer,
+    s_state: Buffer,
+}
+
+enum Mixer {
+    Attn(AttnW),
+    Delta(DeltaW),
+}
+
+struct Layer {
+    attn_norm: Norm,
+    mixer: Mixer,
+    post_attn: Option<Norm>,
+    ffn_norm: Norm,
+    ffn: FeedForward,
+    post_ffn: Option<Norm>,
+    /// FFN weights live in system RAM; single tokens run the FFN on the CPU
+    cpu_ffn: bool,
+}
+
+struct Kernels {
+    /// [format][index into WIDTHS]
+    matmul: [Vec<Kernel>; 4],
+    /// [format], only for mixture-of-experts models
+    moe: Vec<Kernel>,
+    moe_batch: Vec<Kernel>,
+    /// router: partial dot products, selection, per-expert entry lists
+    route: Option<[Kernel; 3]>,
+    combine: Option<Kernel>,
+    reduce: Kernel,
+    norm: Kernel,
+    addnorm: Kernel,
+    elt: Kernel,
+    store: Kernel,
+    flash: Kernel,
+    flash_combine: Kernel,
+    /// hybrid models only: causal conv, delta rule, query/gate split
+    conv: Option<Kernel>,
+    delta: Option<Kernel>,
+    qsplit: Option<Kernel>,
+}
+
+struct Scratch {
+    h: Buffer,
+    hn: Buffer,
+    q: Buffer,
+    k: Buffer,
+    v: Buffer,
+    /// flash attention partials: (max, sum) per split, token and head
+    attn_ml: Buffer,
+    ao: Buffer,
+    tmp: Buffer,
+    gate: Buffer,
+    up: Buffer,
+    mid: Buffer,
+    experts_out: Buffer,
+    expert_ids: Buffer,
+    expert_weights: Buffer,
+    expert_logits: Buffer,
+    expert_count: Buffer,
+    expert_list: Buffer,
+    part: Buffer,
+    logits: Buffer,
+    /// host-written: token embeddings, then the RoPE tables
+    embd_in: Buffer,
+    rope_in: Buffer,
+    rope: Buffer,
+    readback: Buffer,
+    /// FFN input read by the CPU, and its output written back
+    cpu_x: Buffer,
+    cpu_y: Buffer,
+    /// gated attention: the q projection's [q|gate] rows, and the gate
+    qg: Buffer,
+    agate: Buffer,
+    /// delta layers: conv input/output, z, alpha, beta
+    dqkv: Buffer,
+    dz: Buffer,
+    dalpha: Buffer,
+    dbeta: Buffer,
+    /// output-normed hidden rows read back by `eval_hidden`
+    hidden_rb: Buffer,
+}
+
+pub struct Model {
+    pub gpu: Gpu,
+    pub hp: Arch,
+    pub n_ctx: usize,
+    pub name: String,
+    pub gguf: Gguf,
+    k: Kernels,
+    layers: Vec<Layer>,
+    out_norm: Norm,
+    output: Matrix,
+    /// token_embd in its on-disk form, held in RAM so that generation never
+    /// waits on a page fault from disk.
+    embd: (GgmlType, Vec<u8>),
+    s: Scratch,
+    cb: vk::CommandBuffer,
+    fence: vk::Fence,
+    /// tokens currently held in the KV cache
+    pub history: Vec<u32>,
+    /// zeros the size of the biggest recurrent state, to clear it with a copy
+    zeros: Buffer,
+    pub vram_bytes: u64,
+    pub host_bytes: u64,
+    /// FFN weights computed by the CPU during generation
+    pub cpu_bytes: u64,
+    pub cpu_layers: usize,
+    profile: Option<(vk::QueryPool, BTreeMap<&'static str, f64>)>,
+    /// Wall time split of eval(): [inputs, record, gpu wait, logits copy], plus
+    /// GPU span (first to last command) from two timestamps per submission.
+    pub timing: Timing,
+}
+
+#[derive(Default)]
+pub struct Timing {
+    pub inputs: std::time::Duration,
+    pub record: std::time::Duration,
+    pub wait: std::time::Duration,
+    pub logits: std::time::Duration,
+    pub cpu_ffn: std::time::Duration,
+    pub gpu_ms: f64,
+    pub submits: usize,
+    span: Option<vk::QueryPool>,
+}
+
+pub struct LoadOptions {
+    pub n_ctx: usize,
+    /// Cap on VRAM used by this process in MiB (None = what the driver reports free).
+    pub vram_limit_mib: Option<u64>,
+    /// Never compute on the CPU: what does not fit is read by the GPU over PCIe.
+    pub gpu_only: bool,
+}
+
+struct Loader<'a> {
+    gpu: &'a Gpu,
+    g: &'a Gguf,
+    staging: Buffer,
+    vram_left: u64,
+    vram_bytes: u64,
+    host_bytes: u64,
+    /// while set, allocations go to CPU-cached system RAM (FFN of CPU layers)
+    cpu_side: bool,
+    cpu_bytes: u64,
+}
+
+type Perm<'a> = Option<&'a dyn Fn(usize) -> usize>;
+
+impl Loader<'_> {
+    /// Allocate in VRAM while the budget lasts, then spill to GPU-visible system RAM.
+    fn place(&mut self, size: u64) -> Result<Buffer> {
+        if self.cpu_side {
+            self.cpu_bytes += size;
+            return self.gpu.alloc(size, Mem::Readback);
+        }
+        if size <= self.vram_left
+            && let Ok(b) = self.gpu.alloc(size, Mem::Device)
+        {
+            self.vram_left -= size;
+            self.vram_bytes += size;
+            return Ok(b);
+        }
+        self.host_bytes += size;
+        self.gpu.alloc(size, Mem::Host)
+    }
+
+    fn info(&self, name: &str) -> Result<TensorInfo> {
+        self.g.tensor(name).cloned().with_context(|| format!("model is missing tensor {name}"))
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> Result<Buffer> {
+        let b = self.place(bytes.len() as u64)?;
+        self.gpu.upload(&self.staging, &b, 0, bytes)?;
+        Ok(b)
+    }
+
+    /// An F32 tensor, optionally reordered.
+    fn floats(&mut self, name: &str, len: usize, perm: Perm) -> Result<Buffer> {
+        let t = self.info(name)?;
+        ensure!(t.ty == GgmlType::F32 && t.n_elems() as usize == len, "{name}: expected F32[{len}], got {:?} {:?}", t.ty, t.dims);
+        let mut data = self.g.read(&t)?;
+        if let Some(p) = perm {
+            data = (0..len).flat_map(|i| &data[p(i) * 4..p(i) * 4 + 4]).copied().collect();
+        }
+        self.put(&data)
+    }
+
+    fn norm(&mut self, name: &str, len: usize) -> Result<Norm> {
+        let w = self.floats(&format!("{name}.weight"), len, None)?;
+        let bias = format!("{name}.bias");
+        let bias = match self.g.tensor(&bias) {
+            Some(_) => Some(self.floats(&bias, len, None)?),
+            None => None,
+        };
+        Ok(Norm { w, bias })
+    }
+
+    /// A tensor read for repacking, checked against the expected shape.
+    fn quantized(&mut self, name: &str, cols: usize, rows: usize) -> Result<(Fmt, Vec<u8>)> {
+        let t = self.info(name)?;
+        ensure!(t.dims == [cols as u64, rows as u64], "{name}: shape {:?}, expected [{cols}, {rows}]", t.dims);
+        ensure!(cols % repack::BLOCK == 0, "{name}: {cols} columns is not a multiple of 256");
+        let fmt = Fmt::from_type(t.ty).with_context(|| name.to_string())?;
+        Ok((fmt, self.g.read(&t)?))
+    }
+
+    fn pack(&mut self, name: &str, fmt: Fmt, cols: usize, data: &[u8], rows: usize, perm: Perm) -> Result<Matrix> {
+        let reordered: Vec<u8>;
+        let data = match perm {
+            Some(p) => {
+                let rb = data.len() / rows;
+                reordered = (0..rows).flat_map(|i| &data[p(i) * rb..(p(i) + 1) * rb]).copied().collect();
+                &reordered
+            }
+            None => data,
+        };
+        let mut packed = vec![0u8; repack::packed_bytes(fmt, rows, cols)];
+        repack::repack(fmt, rows, cols, data, &mut packed);
+        let buf = self.put(&packed)?;
+        Ok(Matrix { buf, fmt, rows, cols, permuted: perm.is_some(), name: name.to_string(), cpu: self.cpu_side })
+    }
+
+    /// `perm` reorders output rows: new row i is stored row `perm(i)`.
+    fn matrix(&mut self, name: &str, cols: usize, rows: usize, perm: Perm) -> Result<Matrix> {
+        let (fmt, data) = self.quantized(name, cols, rows)?;
+        self.pack(name, fmt, cols, &data, rows, perm)
+    }
+
+    fn experts(&mut self, name: &str, cols: usize, rows: usize, n: usize) -> Result<Experts> {
+        let t = self.info(name)?;
+        ensure!(t.dims == [cols as u64, rows as u64, n as u64], "{name}: shape {:?}", t.dims);
+        let fmt = Fmt::from_type(t.ty).with_context(|| name.to_string())?;
+        let data = self.g.read(&t)?;
+        let one = repack::packed_bytes(fmt, rows, cols);
+        let mut packed = vec![0u8; one * n];
+        for (src, dst) in data.chunks_exact(data.len() / n).zip(packed.chunks_exact_mut(one)) {
+            repack::repack(fmt, rows, cols, src, dst);
+        }
+        let buf = self.put(&packed)?;
+        Ok(Experts { buf, fmt, rows, cols, stride: one / 16 })
+    }
+}
+
+/// (blocks per slice, slices) for one matmul. Narrow matrices are cut along
+/// their columns to give the 28 CUs enough waves; the best count differs
+/// between the memory-bound single-vector case and the ALU-bound batch.
+fn slices_for(rows: usize, cols: usize, batch: bool) -> (usize, usize) {
+    let n_blocks = cols / repack::BLOCK;
+    let tiles = rows.div_ceil(repack::TILE);
+    // Tuned on the R9 380 with Llama 3.2 3B.
+    // 64 measured best end to end for one token: more slices win in isolation
+    // (see `vulcan matbench`) but lose to the extra reduce passes.
+    let waves: usize = if batch { 1024 } else { 64 };
+    let want = waves.div_ceil(tiles).clamp(1, n_blocks);
+    let bps = n_blocks.div_ceil(want);
+    (bps, n_blocks.div_ceil(bps))
+}
+
+/// Start recording a GPU segment (one submission).
+fn begin_segment<'a>(gpu: &'a Gpu, cb: vk::CommandBuffer, profile: Option<vk::QueryPool>, span: Option<vk::QueryPool>) -> Result<Rec<'a>> {
+    let r = Rec::begin(gpu, cb, profile)?;
+    if let Some(qp) = span {
+        unsafe {
+            gpu.device.cmd_reset_query_pool(cb, qp, 0, 2);
+            gpu.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, qp, 0);
+        }
+    }
+    Ok(r)
+}
+
+/// Submit a segment, wait for it, and account its time.
+fn end_segment(
+    r: Rec,
+    fence: vk::Fence,
+    timing: &mut Timing,
+    profile: &mut Option<(vk::QueryPool, BTreeMap<&'static str, f64>)>,
+) -> Result<()> {
+    let (gpu, cb) = (r.gpu, r.cb);
+    if let Some(qp) = timing.span {
+        unsafe { gpu.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 1) };
+    }
+    let names = r.end()?;
+    let t_wait = std::time::Instant::now();
+    gpu.submit(cb, fence)?;
+    gpu.wait(fence)?;
+    timing.wait += t_wait.elapsed();
+    if let Some(qp) = timing.span {
+        let ts = gpu.timestamps(qp, 2)?;
+        timing.gpu_ms += (ts[1] - ts[0]) as f64 * gpu.ts_period_ns as f64 * 1e-6;
+    }
+    if let (Some((qp, acc)), Some(names)) = (profile, names) {
+        let ts = gpu.timestamps(*qp, names.len() + 1)?;
+        debug_assert!(ts.len() <= MAX_TIMESTAMPS as usize);
+        for (i, name) in names.iter().enumerate() {
+            *acc.entry(name).or_default() += (ts[i + 1] - ts[i]) as f64 * gpu.ts_period_ns as f64 * 1e-6;
+        }
+    }
+    Ok(())
+}
+
+/// One token's gated FFN on the CPU: out = down(act(gate(x)) * up(x)).
+fn cpu_ffn(ffn: &FeedForward, kind: Ffn, x: &[f32], out: &mut [f32]) {
+    let FeedForward::Gated { gate, up, down } = ffn else { unreachable!("CPU FFN is only placed for gated networks") };
+    let mut g = vec![0f32; gate.rows];
+    let mut u = vec![0f32; up.rows];
+    // plain slices: the matrices themselves hold raw pointers and are not Sync
+    let (gw, uw) = (gate.host_bytes(), up.host_bytes());
+    let ((gf, gr, gc), (uf, ur, uc)) = ((gate.fmt, gate.rows, gate.cols), (up.fmt, up.rows, up.cols));
+    rayon::join(|| crate::cpu::matvec(gf, gw, gr, gc, x, &mut g), || crate::cpu::matvec(uf, uw, ur, uc, x, &mut u));
+    for (a, b) in g.iter_mut().zip(&u) {
+        // same formulas as shaders/elt.comp
+        *a = if kind == Ffn::GeluGate {
+            0.5 * *a * (1.0 + (0.797_884_6 * *a * (1.0 + 0.044715 * *a * *a)).tanh()) * b
+        } else {
+            *a / (1.0 + (-*a).exp()) * b
+        };
+    }
+    crate::cpu::matvec(down.fmt, down.host_bytes(), down.rows, down.cols, &g, out);
+}
+
+/// Position splits for flash attention: enough waves to cover the CUs, but
+/// no split shorter than two 64-position tiles. The partials buffers hold
+/// MAX_ATTN_SLICES splits of a full batch, so fewer tokens may use more splits
+/// (models with few KV heads need them at long context).
+fn attn_splits(visible: usize, n_kv: usize, n_tok: usize) -> usize {
+    const WAVES: usize = 128; // measured: 32 and 64 starve long contexts, 256+ is no better
+    let cap = (MAX_ATTN_SLICES * N_BATCH / n_tok).min(64);
+    WAVES.div_ceil(n_kv * n_tok).min(visible.div_ceil(128)).clamp(1, cap)
+}
+
+impl Model {
+    pub fn load(gguf: Gguf, name: String, opts: &LoadOptions) -> Result<Self> {
+        let train = Arch::from_gguf(&gguf, opts.n_ctx)?.n_ctx_train;
+        let n_ctx = opts.n_ctx.clamp(64, train.max(64)).next_multiple_of(64);
+        let hp = Arch::from_gguf(&gguf, n_ctx)?;
+        let (e, nh, nkv, hd, ff) = (hp.n_embd, hp.n_head, hp.n_kv, hp.head_dim, hp.n_ff);
+        let (qw, kw) = (nh * hd, nkv * hd);
+        let (n_experts, used) = match hp.ffn {
+            Ffn::Experts { n, used } => (n, used),
+            _ => (0, 0),
+        };
+        ensure!(n_experts <= 64, "more than 64 experts");
+
+        let gpu = Gpu::new()?;
+        let spec_a = [(nh / nkv) as u32, hd as u32];
+        let mm = |fmt: Fmt| -> Result<Vec<Kernel>> {
+            WIDTHS
+                .iter()
+                .map(|&nt| {
+                    let name = if nt == 1 { "matmul" } else { "matmul_batch" };
+                    gpu.kernel(name, spv!("matmul"), 3, &[fmt as u32, nt as u32])
+                })
+                .collect()
+        };
+        let experts = |name, spv: &[u8], n_bind, extra: &[u32]| -> Result<Vec<Kernel>> {
+            if n_experts == 0 {
+                return Ok(Vec::new());
+            }
+            [Fmt::Q4K, Fmt::Q6K, Fmt::Q40, Fmt::Q80]
+                .iter()
+                .map(|&f| gpu.kernel(name, spv, n_bind, &[&[f as u32, used as u32], extra].concat()))
+                .collect()
+        };
+        let moe = experts("moe_matmul", spv!("moe"), 4, &[])?;
+        let moe_batch = experts("moe_matmul_batch", spv!("moe_batch"), 5, &[N_BATCH as u32, MOE_GROUP as u32])?;
+        let optional = |on: bool, name, spv: &[u8], n, spec: &[u32]| -> Result<Option<Kernel>> {
+            Ok(if on { Some(gpu.kernel(name, spv, n, spec)?) } else { None })
+        };
+        let k = Kernels {
+            matmul: [mm(Fmt::Q4K)?, mm(Fmt::Q6K)?, mm(Fmt::Q40)?, mm(Fmt::Q80)?],
+            moe,
+            moe_batch,
+            route: if n_experts > 0 {
+                let ne = n_experts as u32;
+                Some([
+                    gpu.kernel("moe_route", spv!("route_part"), 3, &[ne])?,
+                    gpu.kernel("moe_select", spv!("route"), 3, &[ne, used as u32])?,
+                    gpu.kernel("moe_list", spv!("route_list"), 3, &[ne, N_BATCH as u32])?,
+                ])
+            } else {
+                None
+            },
+            combine: optional(n_experts > 0, "moe_combine", spv!("combine"), 3, &[used as u32])?,
+            reduce: gpu.kernel("reduce", spv!("reduce"), 2, &[])?,
+            norm: gpu.kernel("norm", spv!("norm"), 4, &[])?,
+            addnorm: gpu.kernel("add_norm", spv!("addnorm"), 5, &[])?,
+            elt: gpu.kernel("elementwise", spv!("elt"), 3, &[])?,
+            store: gpu.kernel("rope_kv_store", spv!("store"), 3, &[])?,
+            flash: gpu.kernel("flash_attn", spv!("flash"), 5, &spec_a)?,
+            flash_combine: gpu.kernel("flash_combine", spv!("flash_combine"), 3, &[hd as u32])?,
+            conv: optional(hp.ssm.is_some(), "conv", spv!("conv"), 3, &[hp.ssm.map_or(4, |m| m.conv_k as u32)])?,
+            delta: optional(hp.ssm.is_some(), "delta_rule", spv!("delta"), 9, &[])?,
+            qsplit: optional(hp.attn_gate, "qsplit", spv!("qsplit"), 3, &[])?,
+        };
+
+        let free = gpu.vram_free();
+        // Leave headroom for the driver, command buffers and the desktop.
+        let mut budget = free.saturating_sub(128 << 20);
+        if let Some(l) = opts.vram_limit_mib {
+            budget = budget.min(l << 20);
+        }
+        let staging = gpu.alloc(64 << 20, Mem::Host)?;
+        let mut ld = Loader { gpu: &gpu, g: &gguf, staging, vram_left: budget, vram_bytes: 0, host_bytes: 0, cpu_side: false, cpu_bytes: 0 };
+
+        // Hot buffers first so they always land in VRAM when anything does.
+        let nb = N_BATCH;
+        let f = |ld: &mut Loader, n: usize| -> Result<Buffer> { ld.place(n.max(4) as u64 * 4) };
+        let fused = hp.family == Family::Phi3;
+        let up_w = if hp.ffn == Ffn::FusedGate { 2 * ff } else { ff };
+        let ff_slots = ff * used.max(1);
+
+        // `part` holds attention slices, or the slices of one concurrent matmul group.
+        let part = |rows: usize, cols: usize| {
+            [false, true]
+                .map(|batch| match slices_for(rows, cols, batch).1 {
+                    1 => 0,
+                    n => n * N_BATCH * rows,
+                })
+                .into_iter()
+                .max()
+                .unwrap_or(0)
+        };
+        let q_rows = if hp.attn_gate { 2 * qw } else { qw };
+        let ssm = hp.ssm;
+        let (cd, vd, nvh) = ssm.map_or((1, 1, 1), |m| (m.conv_dim(), m.value_dim(), m.nv));
+        let qkv_part = part(q_rows, e) + 2 * part(kw, e);
+        let delta_part = if ssm.is_some() { part(cd, e) + part(vd, e) + 2 * part(nvh, e) } else { 0 };
+        let ffn_part = match hp.ffn {
+            Ffn::Experts { .. } => 0,
+            Ffn::FusedGate => part(up_w, e).max(part(e, ff)),
+            _ => (2 * part(ff, e)).max(part(e, ff)),
+        };
+        let part_len = [MAX_ATTN_SLICES * N_BATCH * qw, qkv_part, part(e, qw.max(vd)), ffn_part, delta_part].into_iter().max().unwrap_or(0);
+
+        let rope_floats = hp.ropes.len() * nb * hp.rope_dim;
+        let s = Scratch {
+            h: f(&mut ld, nb * e)?,
+            hn: f(&mut ld, nb * e)?,
+            q: f(&mut ld, nb * qw)?,
+            k: f(&mut ld, nb * kw)?,
+            v: f(&mut ld, nb * kw)?,
+            attn_ml: f(&mut ld, MAX_ATTN_SLICES * nb * nh * 2)?,
+            ao: f(&mut ld, nb * qw.max(vd))?,
+            tmp: f(&mut ld, nb * e)?,
+            gate: f(&mut ld, nb * ff_slots)?,
+            up: f(&mut ld, nb * up_w * used.max(1))?,
+            mid: f(&mut ld, nb * ff_slots)?,
+            experts_out: f(&mut ld, nb * used * e)?,
+            expert_ids: f(&mut ld, nb * used)?,
+            expert_weights: f(&mut ld, nb * used)?,
+            expert_logits: f(&mut ld, nb * n_experts)?,
+            expert_count: f(&mut ld, n_experts)?,
+            expert_list: f(&mut ld, nb * n_experts)?,
+            part: f(&mut ld, part_len)?,
+            logits: f(&mut ld, hp.n_vocab)?,
+            embd_in: gpu.alloc((nb * e * 4) as u64, Mem::Host)?,
+            rope_in: gpu.alloc((rope_floats * 4) as u64, Mem::Host)?,
+            rope: f(&mut ld, rope_floats)?,
+            readback: gpu.alloc(hp.n_vocab as u64 * 4, Mem::Readback)?,
+            cpu_x: gpu.alloc((e * 4) as u64, Mem::Readback)?,
+            cpu_y: gpu.alloc((e * 4) as u64, Mem::Host)?,
+            qg: f(&mut ld, nb * if hp.attn_gate { 2 * qw } else { 1 })?,
+            agate: f(&mut ld, nb * if hp.attn_gate { qw } else { 1 })?,
+            dqkv: f(&mut ld, nb * cd)?,
+            dz: f(&mut ld, nb * vd)?,
+            dalpha: f(&mut ld, nb * nvh)?,
+            dbeta: f(&mut ld, nb * nvh)?,
+            hidden_rb: gpu.alloc((nb * e * 4) as u64, Mem::Readback)?,
+        };
+        let kv_bytes = (nkv * n_ctx * hd * 2) as u64;
+        let mut caches = Vec::with_capacity(hp.n_layer);
+        for il in 0..hp.n_layer {
+            caches.push(if hp.is_attn(il) { Some((ld.place(kv_bytes)?, ld.place(kv_bytes)?)) } else { None });
+        }
+
+        // The output projection runs once per token on the biggest matrix: keep it in VRAM.
+        let out_name = if gguf.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
+        let output = ld.matrix(out_name, e, hp.n_vocab, None)?;
+        let out_norm = ld.norm("output_norm", e)?;
+        let mut layers = Vec::with_capacity(hp.n_layer);
+        // What does not fit in VRAM: move the FFN of the last layers to system
+        // RAM, where the CPU reads it ~3x faster than the GPU can over PCIe.
+        // Attention weights and the KV cache stay on the GPU.
+        let cpu_ffn = {
+            let gated = !opts.gpu_only && !gguf.tensors.iter().any(|t| t.ty == GgmlType::Q8_0) && matches!(hp.ffn, Ffn::SiluGate | Ffn::GeluGate) && crate::cpu::available();
+            let size = |t: &TensorInfo| match (Fmt::from_type(t.ty), t.dims.as_slice()) {
+                (Ok(f), &[c, r]) => repack::packed_bytes(f, r as usize, c as usize) as u64,
+                _ => t.n_bytes() as u64,
+            };
+            let (mut attn, mut ffn) = (vec![0u64; hp.n_layer], vec![0u64; hp.n_layer]);
+            for t in &gguf.tensors {
+                let Some(rest) = t.name.strip_prefix("blk.") else { continue };
+                let Some((il, name)) = rest.split_once('.') else { continue };
+                let Ok(il) = il.parse::<usize>() else { continue };
+                if il >= hp.n_layer {
+                    continue;
+                }
+                if gated && ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"].contains(&name) {
+                    ffn[il] += size(t);
+                } else {
+                    attn[il] += size(t);
+                }
+            }
+            let mut need: u64 = attn.iter().chain(&ffn).sum();
+            let room = ld.vram_left.saturating_sub(32 << 20);
+            let mut cpu = vec![false; hp.n_layer];
+            for il in (0..hp.n_layer).rev() {
+                if need <= room || ffn[il] == 0 {
+                    break;
+                }
+                cpu[il] = true;
+                need -= ffn[il];
+            }
+            cpu
+        };
+        for (il, cache) in caches.into_iter().enumerate() {
+            let n = |s: &str| format!("blk.{il}.{s}.weight");
+            let blk = |s: &str| format!("blk.{il}.{s}");
+            // Split RoPE rotates dimension i with i + rope_dim/2. Reordering the Q
+            // and K rows (their dot product is unchanged) turns that into the
+            // adjacent pairs the store kernel rotates.
+            let (half, rd) = (hp.rope_dim / 2, hp.rope_dim);
+            let pairs = move |i: usize| {
+                let d = i % hd;
+                if d < rd { i - d + d / 2 + d % 2 * half } else { i }
+            };
+            let perm: Perm = if hp.rope_split { Some(&pairs) } else { None };
+            let order = |i: usize| perm.map_or(i, |p| p(i));
+            // gated attention interleaves [q | gate] per head: only the q half rotates
+            let q_span = if hp.attn_gate { 2 * hd } else { hd };
+            let q_pairs = move |i: usize| {
+                let d = i % q_span;
+                if d < rd { i - d + d / 2 + d % 2 * half } else { i }
+            };
+            let q_perm: Perm = if hp.rope_split { Some(&q_pairs) } else { None };
+
+            let mixer = if let Some((kc, vc)) = cache {
+            let qkv = if fused {
+                // one matrix producing Q, K and V: split it into three
+                let name = n("attn_qkv");
+                let (fmt, data) = ld.quantized(&name, e, qw + 2 * kw)?;
+                let rb = data.len() / (qw + 2 * kw);
+                let (q, rest) = data.split_at(qw * rb);
+                let (k, v) = rest.split_at(kw * rb);
+                [
+                    ld.pack(&format!("{name}[q]"), fmt, e, q, qw, perm)?,
+                    ld.pack(&format!("{name}[k]"), fmt, e, k, kw, perm)?,
+                    ld.pack(&format!("{name}[v]"), fmt, e, v, kw, None)?,
+                ]
+            } else {
+                [
+                    ld.matrix(&n("attn_q"), e, q_rows, q_perm)?,
+                    ld.matrix(&n("attn_k"), e, kw, perm)?,
+                    ld.matrix(&n("attn_v"), e, kw, None)?,
+                ]
+            };
+            let bias = if gguf.tensor(&blk("attn_q.bias")).is_some() {
+                let b = |s: &str| format!("blk.{il}.{s}.bias");
+                Some([
+                    ld.floats(&b("attn_q"), qw, Some(&order))?,
+                    ld.floats(&b("attn_k"), kw, Some(&order))?,
+                    ld.floats(&b("attn_v"), kw, None)?,
+                ])
+            } else {
+                None
+            };
+            ensure!(gguf.tensor(&blk("attn_output.bias")).is_none(), "attention output bias is not supported");
+            let qk_norm = if gguf.tensor(&n("attn_q_norm")).is_some() {
+                // the weights follow the same dimension order as the rows they scale
+                let one = |i: usize| order(i) % hd;
+                Some([ld.floats(&n("attn_q_norm"), hd, Some(&one))?, ld.floats(&n("attn_k_norm"), hd, Some(&one))?])
+            } else {
+                None
+            };
+                Mixer::Attn(AttnW { qkv, bias, qk_norm, wo: ld.matrix(&n("attn_output"), qw, e, None)?, kc, vc })
+            } else {
+                let m = hp.ssm.expect("recurrent layer without SSM geometry");
+                let zeros = |ld: &mut Loader, n: usize| ld.put(&vec![0u8; n * 4]);
+                Mixer::Delta(DeltaW {
+                    qkv: ld.matrix(&n("attn_qkv"), e, m.conv_dim(), None)?,
+                    z: ld.matrix(&n("attn_gate"), e, m.value_dim(), None)?,
+                    alpha: ld.matrix(&n("ssm_alpha"), e, m.nv, None)?,
+                    beta: ld.matrix(&n("ssm_beta"), e, m.nv, None)?,
+                    out: ld.matrix(&n("ssm_out"), m.value_dim(), e, None)?,
+                    conv: ld.floats(&n("ssm_conv1d"), m.conv_dim() * m.conv_k, None)?,
+                    a: ld.floats(&blk("ssm_a"), m.nv, None)?,
+                    dt: ld.floats(&blk("ssm_dt.bias"), m.nv, None)?,
+                    norm: ld.floats(&n("ssm_norm"), m.dv, None)?,
+                    conv_state: zeros(&mut ld, m.conv_dim() * (m.conv_k - 1))?,
+                    s_state: zeros(&mut ld, m.nv * m.dk * m.dv)?,
+                })
+            };
+            let gemma = hp.family == Family::Gemma3;
+            let ffn = match hp.ffn {
+                Ffn::SiluGate | Ffn::GeluGate => {
+                    ld.cpu_side = cpu_ffn[il];
+                    let f = FeedForward::Gated {
+                        gate: ld.matrix(&n("ffn_gate"), e, ff, None)?,
+                        up: ld.matrix(&n("ffn_up"), e, ff, None)?,
+                        down: ld.matrix(&n("ffn_down"), ff, e, None)?,
+                    };
+                    ld.cpu_side = false;
+                    f
+                }
+                Ffn::ReluSquared | Ffn::FusedGate => FeedForward::Plain {
+                    up: ld.matrix(&n("ffn_up"), e, up_w, None)?,
+                    down: ld.matrix(&n("ffn_down"), ff, e, None)?,
+                },
+                Ffn::Experts { n: ne, .. } => FeedForward::Experts {
+                    router: ld.floats(&n("ffn_gate_inp"), e * ne, None)?,
+                    gate: ld.experts(&n("ffn_gate_exps"), e, ff, ne)?,
+                    up: ld.experts(&n("ffn_up_exps"), e, ff, ne)?,
+                    down: ld.experts(&n("ffn_down_exps"), ff, e, ne)?,
+                },
+            };
+            layers.push(Layer {
+                attn_norm: ld.norm(&blk("attn_norm"), e)?,
+                mixer,
+                post_attn: if gemma { Some(ld.norm(&blk("post_attention_norm"), e)?) } else { None },
+                ffn_norm: ld.norm(&blk(if hp.family == Family::Qwen35 { "post_attention_norm" } else { "ffn_norm" }), e)?,
+                ffn,
+                post_ffn: if gemma { Some(ld.norm(&blk("post_ffw_norm"), e)?) } else { None },
+                cpu_ffn: cpu_ffn[il],
+            });
+        }
+        let embd = {
+            let t = ld.info("token_embd.weight")?;
+            (t.ty, gguf.read(&t)?)
+        };
+        let zeros = {
+            let bytes = hp.ssm.map_or(4, |m| (m.nv * m.dk * m.dv).max(m.conv_dim() * (m.conv_k - 1)) * 4);
+            ld.put(&vec![0u8; bytes])?
+        };
+        let (vram_bytes, host_bytes, cpu_bytes, staging) = (ld.vram_bytes, ld.host_bytes, ld.cpu_bytes, ld.staging);
+        let cpu_layers = layers.iter().filter(|l| l.cpu_ffn).count();
+        gpu.free(staging);
+
+        let cb = gpu.cmdbuf()?;
+        let fence = gpu.fence()?;
+        Ok(Self {
+            gpu,
+            hp,
+            n_ctx,
+            name,
+            gguf,
+            k,
+            layers,
+            out_norm,
+            output,
+            embd,
+            s,
+            cb,
+            fence,
+            history: Vec::new(),
+            zeros,
+            vram_bytes,
+            host_bytes,
+            cpu_bytes,
+            cpu_layers,
+            profile: None,
+            timing: Timing::default(),
+        })
+    }
+
+    pub fn n_past(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Forget cached tokens past `n`; returns how many remain cached. A hybrid
+    /// model's recurrent state cannot be rolled back, so it restarts from zero.
+    pub fn truncate(&mut self, n: usize) -> usize {
+        if n >= self.history.len() {
+            return self.history.len();
+        }
+        if self.hp.ssm.is_some() {
+            self.history.clear();
+            self.reset_state().expect("clearing the recurrent state");
+            return 0;
+        }
+        self.history.truncate(n);
+        n
+    }
+
+    /// Zero every delta layer's conv tail and state.
+    fn reset_state(&mut self) -> Result<()> {
+        let mut r = Rec::begin(&self.gpu, self.cb, None)?;
+        for l in &self.layers {
+            if let Mixer::Delta(d) = &l.mixer {
+                for b in [&d.conv_state, &d.s_state] {
+                    r.copy(self.zeros.all(), b.all(), b.size);
+                }
+            }
+        }
+        r.end()?;
+        self.gpu.submit(self.cb, self.fence)?;
+        self.gpu.wait(self.fence)
+    }
+
+    /// The first attention layer: what the matrix benchmarks and selftests probe.
+    fn probe_layer(&self) -> (&Layer, &AttnW) {
+        self.layers
+            .iter()
+            .find_map(|l| match &l.mixer {
+                Mixer::Attn(a) => Some((l, a)),
+                Mixer::Delta(_) => None,
+            })
+            .expect("a model has an attention layer")
+    }
+
+    /// Start collecting `timing` (resets it).
+    pub fn enable_timing(&mut self) -> Result<()> {
+        self.timing = Timing { span: Some(self.gpu.query_pool()?), ..Default::default() };
+        Ok(())
+    }
+
+    pub fn enable_profile(&mut self) -> Result<()> {
+        self.profile = Some((self.gpu.query_pool()?, BTreeMap::new()));
+        Ok(())
+    }
+
+    /// Accumulated GPU milliseconds per kernel since `enable_profile`.
+    pub fn profile_ms(&self) -> Option<&BTreeMap<&'static str, f64>> {
+        self.profile.as_ref().map(|p| &p.1)
+    }
+
+    /// Append `tokens` to the context and return the logits after the last one.
+    pub fn eval(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        ensure!(!tokens.is_empty(), "no tokens to evaluate");
+        if self.n_past() + tokens.len() > self.n_ctx {
+            bail!("context full: {} + {} tokens > {} (raise --ctx)", self.n_past(), tokens.len(), self.n_ctx);
+        }
+        let n_chunks = tokens.chunks(N_BATCH).len();
+        for (i, chunk) in tokens.chunks(N_BATCH).enumerate() {
+            self.eval_chunk(chunk, i + 1 == n_chunks, &[])?;
+        }
+        let t = std::time::Instant::now();
+        let ptr = self.s.readback.ptr as *const f32;
+        let scale = 1.0 / self.hp.logit_scale;
+        let out = unsafe { std::slice::from_raw_parts(ptr, self.hp.n_vocab) }.iter().map(|&l| l * scale).collect();
+        self.timing.logits += t.elapsed();
+        Ok(out)
+    }
+
+    /// Append `tokens` to the context and return the output-normed hidden state
+    /// (n_embd floats) of each position in `rows`, without projecting to logits.
+    pub fn eval_hidden(&mut self, tokens: &[u32], rows: &[usize]) -> Result<Vec<Vec<f32>>> {
+        ensure!(!tokens.is_empty(), "no tokens to evaluate");
+        ensure!(rows.iter().all(|&r| r < tokens.len()), "hidden-state row out of range");
+        if self.n_past() + tokens.len() > self.n_ctx {
+            bail!("context full: {} + {} tokens > {} (raise --ctx)", self.n_past(), tokens.len(), self.n_ctx);
+        }
+        let e = self.hp.n_embd;
+        let mut out = vec![Vec::new(); rows.len()];
+        let mut base = 0;
+        for chunk in tokens.chunks(N_BATCH) {
+            let here: Vec<(usize, usize)> = rows.iter().enumerate().filter(|(_, r)| **r >= base && **r < base + chunk.len()).map(|(i, r)| (i, r - base)).collect();
+            let local: Vec<usize> = here.iter().map(|x| x.1).collect();
+            self.eval_chunk(chunk, false, &local)?;
+            for (k, (i, _)) in here.iter().enumerate() {
+                out[*i] = unsafe { std::slice::from_raw_parts((self.s.hidden_rb.ptr as *const f32).add(k * e), e) }.to_vec();
+            }
+            base += chunk.len();
+        }
+        Ok(out)
+    }
+
+    fn write_inputs(&self, tokens: &[u32]) -> Result<()> {
+        let e = self.hp.n_embd;
+        let (ty, data) = (self.embd.0, &self.embd.1);
+        let row_bytes = data.len() / self.hp.n_vocab;
+        let embd = unsafe { std::slice::from_raw_parts_mut(self.s.embd_in.ptr as *mut f32, N_BATCH * e) };
+        // Decode into a local first: mapped memory is write-combined.
+        let mut row = vec![0.0f32; e];
+        for (i, &tok) in tokens.iter().enumerate() {
+            let tok = tok as usize;
+            ensure!(tok < self.hp.n_vocab, "token id {tok} out of range");
+            repack::dequantize_row(ty, &data[tok * row_bytes..(tok + 1) * row_bytes], &mut row)?;
+            row.iter_mut().for_each(|v| *v *= self.hp.embd_scale);
+            embd[i * e..(i + 1) * e].copy_from_slice(&row);
+        }
+        let half = self.hp.rope_dim / 2;
+        let table = N_BATCH * half * 2;
+        let out = unsafe { std::slice::from_raw_parts_mut(self.s.rope_in.ptr as *mut f32, self.hp.ropes.len() * table) };
+        for (r, rope) in self.hp.ropes.iter().enumerate() {
+            for i in 0..tokens.len() {
+                let pos = (self.n_past() + i) as f64;
+                for (p, &f) in rope.freq.iter().enumerate() {
+                    let (sin, cos) = (pos * f as f64).sin_cos();
+                    out[r * table + (i * half + p) * 2] = cos as f32 * rope.scale;
+                    out[r * table + (i * half + p) * 2 + 1] = sin as f32 * rope.scale;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Independent matrix products: they may run concurrently, each sliced
+    /// one keeping its partial sums in its own stretch of `part`.
+    fn matmuls(&self, r: &mut Rec, jobs: &[(&Matrix, BufRange, &Buffer)], n_tok: usize) {
+        let width = WIDTHS.iter().position(|&w| w >= n_tok).expect("chunk larger than N_BATCH");
+        let nt = WIDTHS[width];
+        let mut sliced = Vec::new();
+        let mut off = 0u64;
+        for &(m, x, y) in jobs {
+            let (bps, n_slices) = slices_for(m.rows, m.cols, n_tok > 1);
+            let dst = if n_slices == 1 {
+                y.all()
+            } else {
+                let part = self.s.part.at(off);
+                sliced.push((part, y, m.rows, n_slices));
+                off += (n_slices * nt * m.rows * 4) as u64;
+                part
+            };
+            // x must cover all NT vectors the shader reads, even unused ones.
+            debug_assert!(x.len >= (nt * m.cols * 4) as u64);
+            r.dispatch(
+                &self.k.matmul[m.fmt as usize][width],
+                &[m.buf.all(), x, dst],
+                &[(m.cols / repack::BLOCK) as u32, bps as u32, (m.cols / 4) as u32, m.rows as u32, n_tok as u32],
+                [m.rows.div_ceil(repack::TILE) as u32, n_slices as u32, 1],
+            );
+        }
+        r.barrier();
+        if !sliced.is_empty() {
+            for (part, y, rows, n_slices) in sliced {
+                self.reduce(r, part, y, rows, n_slices, n_tok);
+            }
+            r.barrier();
+        }
+    }
+
+    fn reduce(&self, r: &mut Rec, part: BufRange, y: &Buffer, rows: usize, n_slices: usize, n_tok: usize) {
+        r.dispatch(
+            &self.k.reduce,
+            &[part, y.all()],
+            &[rows as u32, n_slices as u32, n_tok as u32],
+            [rows.div_ceil(64) as u32, n_tok as u32, 1],
+        );
+    }
+
+    /// One matmul whose partial sums are left unreduced for `add_norm`.
+    /// Returns (partials, slice count); ends with a barrier.
+    fn matmul_partial(&self, r: &mut Rec, m: &Matrix, x: BufRange, n_tok: usize) -> (BufRange, usize) {
+        let width = WIDTHS.iter().position(|&w| w >= n_tok).expect("chunk larger than N_BATCH");
+        let (bps, n_slices) = slices_for(m.rows, m.cols, n_tok > 1);
+        let dst = if n_slices == 1 { self.s.tmp.all() } else { self.s.part.all() };
+        debug_assert!(x.len >= (WIDTHS[width] * m.cols * 4) as u64);
+        r.dispatch(
+            &self.k.matmul[m.fmt as usize][width],
+            &[m.buf.all(), x, dst],
+            &[(m.cols / repack::BLOCK) as u32, bps as u32, (m.cols / 4) as u32, m.rows as u32, n_tok as u32],
+            [m.rows.div_ceil(repack::TILE) as u32, n_slices as u32, 1],
+        );
+        r.barrier();
+        (dst, n_slices)
+    }
+
+    /// h += residual_scale * sum(part slices); hn = norm(h). Ends with a barrier.
+    fn add_norm(&self, r: &mut Rec, part: (BufRange, usize), norm: &Norm, n: usize) {
+        let e = self.hp.n_embd;
+        r.dispatch(
+            &self.k.addnorm,
+            &[part.0, self.s.h.all(), norm.w.all(), norm.bias.as_ref().unwrap_or(&norm.w).all(), self.s.hn.all()],
+            &[
+                (e / 4) as u32,
+                part.1 as u32,
+                n as u32,
+                self.hp.norm_eps.to_bits(),
+                self.hp.layer_norm as u32,
+                self.hp.residual_scale.to_bits(),
+            ],
+            [1, n as u32, 1],
+        );
+        r.barrier();
+    }
+
+    /// Normalise `n_vec` vectors of `len`, starting at vector `src` of `x`.
+    #[allow(clippy::too_many_arguments)]
+    fn norm(&self, r: &mut Rec, x: &Buffer, w: &Buffer, bias: Option<&Buffer>, y: &Buffer, len: usize, src: usize, n_vec: usize) {
+        r.dispatch(
+            &self.k.norm,
+            &[x.all(), w.all(), y.all(), bias.unwrap_or(w).all()],
+            &[(len / 4) as u32, src as u32, self.hp.norm_eps.to_bits(), self.hp.layer_norm as u32],
+            [1, n_vec as u32, 1],
+        );
+    }
+
+    /// One mode of shaders/elt.comp over `floats` outputs. `push` is
+    /// (m4, scale). The caller places the barrier.
+    #[allow(clippy::too_many_arguments)]
+    fn elt(&self, r: &mut Rec, mode: u32, a: &Buffer, b: &Buffer, o: &Buffer, floats: usize, push: (usize, f32)) {
+        let n4 = floats / 4;
+        r.dispatch(
+            &self.k.elt,
+            &[a.all(), b.all(), o.all()],
+            &[mode, n4 as u32, push.0 as u32, push.1.to_bits()],
+            [n4.div_ceil(64) as u32, 1, 1],
+        );
+    }
+
+    /// `x` -> `y` through each entry's expert. A single token runs one wave set
+    /// per chosen expert; a batch reads each expert's weights once for all the
+    /// tokens that picked it.
+    fn expert_matmul(&self, r: &mut Rec, m: &Experts, x: &Buffer, y: &Buffer, per_slot: bool, n_tok: usize) {
+        let Ffn::Experts { n: n_experts, used } = self.hp.ffn else { unreachable!("expert weights on a dense model") };
+        let slot4 = m.cols / 4;
+        let (x_tok, x_slot) = if per_slot { (slot4 * used, slot4) } else { (slot4, 0) };
+        let pc = [(m.cols / repack::BLOCK) as u32, m.stride as u32, x_tok as u32, x_slot as u32, m.rows as u32];
+        let tiles = m.rows.div_ceil(repack::TILE) as u32;
+        let (ids, s) = (&self.s.expert_ids, &self.s);
+        if n_tok == 1 {
+            let bufs = [m.buf.all(), x.all(), y.all(), ids.all()];
+            r.dispatch(&self.k.moe[m.fmt as usize], &bufs, &pc, [tiles, used as u32, 1]);
+        } else {
+            let bufs = [m.buf.all(), x.all(), y.all(), s.expert_count.all(), s.expert_list.all()];
+            r.dispatch(&self.k.moe_batch[m.fmt as usize], &bufs, &pc, [tiles, n_experts as u32, n_tok.div_ceil(MOE_GROUP) as u32]);
+        }
+    }
+
+    /// Feed-forward network on `s.hn`. Returns the output as unreduced
+    /// partial sums (see `matmul_partial`).
+    fn feed_forward(&self, r: &mut Rec, ffn: &FeedForward, n: usize) -> (BufRange, usize) {
+        let s = &self.s;
+        let (e, ff) = (self.hp.n_embd, self.hp.n_ff);
+        let none = (0, 0.0);
+        let hn = s.hn.all();
+        match ffn {
+            FeedForward::Gated { gate, up, down } => {
+                self.matmuls(r, &[(gate, hn, &s.gate), (up, hn, &s.up)], n);
+                let mode = if self.hp.ffn == Ffn::GeluGate { 3 } else { 1 };
+                self.elt(r, mode, &s.gate, &s.up, &s.mid, n * ff, none);
+                r.barrier();
+                self.matmul_partial(r, down, s.mid.all(), n)
+            }
+            FeedForward::Plain { up, down } => {
+                self.matmuls(r, &[(up, hn, &s.up)], n);
+                if self.hp.ffn == Ffn::FusedGate {
+                    self.elt(r, 5, &s.up, &s.up, &s.mid, n * ff, (ff / 4, 0.0));
+                } else {
+                    self.elt(r, 4, &s.up, &s.up, &s.mid, n * ff, none);
+                }
+                r.barrier();
+                self.matmul_partial(r, down, s.mid.all(), n)
+            }
+            FeedForward::Experts { router, gate, up, down } => {
+                let Ffn::Experts { used, n: ne } = self.hp.ffn else { unreachable!("expert weights on a dense model") };
+                let [part, select, list] = self.k.route.as_ref().expect("router kernels");
+                let len = 16; // vec4s of activations per wave
+                let chunks = (e / 4).div_ceil(len);
+                r.dispatch(part, &[router.all(), hn, s.part.all()], &[(e / 4) as u32, len as u32, n as u32], [chunks as u32, n as u32, 1]);
+                r.barrier();
+                self.reduce(r, s.part.all(), &s.expert_logits, ne, chunks, n);
+                r.barrier();
+                r.dispatch(select, &[s.expert_logits.all(), s.expert_ids.all(), s.expert_weights.all()], &[0], [1, n as u32, 1]);
+                r.barrier();
+                if n > 1 {
+                    r.dispatch(list, &[s.expert_ids.all(), s.expert_count.all(), s.expert_list.all()], &[(n * used) as u32], [1, 1, 1]);
+                    r.barrier();
+                }
+                self.expert_matmul(r, gate, &s.hn, &s.gate, false, n);
+                self.expert_matmul(r, up, &s.hn, &s.up, false, n);
+                r.barrier();
+                self.elt(r, 1, &s.gate, &s.up, &s.mid, n * used * ff, none);
+                r.barrier();
+                self.expert_matmul(r, down, &s.mid, &s.experts_out, true, n);
+                r.barrier();
+                r.dispatch(
+                    self.k.combine.as_ref().expect("combine kernel"),
+                    &[s.experts_out.all(), s.expert_weights.all(), s.tmp.all()],
+                    &[e as u32],
+                    [e.div_ceil(64) as u32, n as u32, 1],
+                );
+                r.barrier();
+                (s.tmp.all(), 1)
+            }
+        }
+    }
+
+    /// `rows`: chunk positions whose output-normed hidden state is copied to `hidden_rb`.
+    fn eval_chunk(&mut self, tokens: &[u32], want_logits: bool, rows: &[usize]) -> Result<()> {
+        let t_in = std::time::Instant::now();
+        self.write_inputs(tokens)?;
+        self.timing.inputs += t_in.elapsed();
+        let t_rec = std::time::Instant::now();
+        let (wait0, cpu0) = (self.timing.wait, self.timing.cpu_ffn);
+        let n = tokens.len();
+        let pos0 = self.n_past();
+        let hp = &self.hp;
+        let (e, nh, nkv, hd) = (hp.n_embd, hp.n_head, hp.n_kv, hp.head_dim);
+        let (qw, kw) = (nh * hd, nkv * hd);
+        let s = &self.s;
+        let prof_qp = self.profile.as_ref().map(|p| p.0);
+        let mut r = begin_segment(&self.gpu, self.cb, prof_qp, self.timing.span)?;
+        r.copy(s.embd_in.all(), s.h.all(), (n * e * 4) as u64);
+        r.copy(s.rope_in.all(), s.rope.all(), (hp.ropes.len() * N_BATCH * hp.rope_dim * 4) as u64);
+
+        let n_total = pos0 + n;
+        let cap = self.n_ctx as u32;
+        // hn already holds this layer's attention-normed input (written by the
+        // previous layer's fused add_norm)
+        let mut hn_ready = false;
+        for (il, l) in self.layers.iter().enumerate() {
+            let (table, window) = hp.layer(il);
+            let window_u = window.map_or(u32::MAX, |w| w as u32);
+            let visible = window.map_or(n_total, |w| n_total.min(w + n));
+            let att_slices = attn_splits(visible, nkv, n);
+
+            if !hn_ready {
+                self.norm(&mut r, &s.h, &l.attn_norm.w, l.attn_norm.bias.as_ref(), &s.hn, e, 0, n);
+                r.barrier();
+            }
+            let hn = s.hn.all();
+            let wo = match &l.mixer {
+                Mixer::Attn(aw) => {
+                let [q, k, v] = &aw.qkv;
+                let q_out = if hp.attn_gate { &s.qg } else { &s.q };
+                self.matmuls(&mut r, &[(q, hn, q_out), (k, hn, &s.k), (v, hn, &s.v)], n);
+                if hp.attn_gate {
+                    let total = n * nh * hd;
+                    r.dispatch(
+                        self.k.qsplit.as_ref().expect("qsplit kernel"),
+                        &[s.qg.all(), s.q.all(), s.agate.all()],
+                        &[total as u32, hd as u32],
+                        [total.div_ceil(64) as u32, 1, 1],
+                    );
+                    r.barrier();
+                }
+                if let Some(bias) = &aw.bias {
+                    for (y, b, w) in [(&s.q, &bias[0], qw), (&s.k, &bias[1], kw), (&s.v, &bias[2], kw)] {
+                        self.elt(&mut r, 2, y, b, y, n * w, (w / 4, 0.0));
+                    }
+                    r.barrier();
+                }
+                if let Some([wq, wk]) = &aw.qk_norm {
+                    self.norm(&mut r, &s.q, wq, None, &s.q, hd, 0, n * nh);
+                    self.norm(&mut r, &s.k, wk, None, &s.k, hd, 0, n * nkv);
+                    r.barrier();
+                }
+                let rope = s.rope.at((table * N_BATCH * hp.rope_dim * 4) as u64);
+                for (mode, src, dst, heads) in [(0u32, &s.q, &s.q, nh), (1, &s.k, &aw.kc, nkv), (2, &s.v, &aw.vc, nkv)] {
+                    r.dispatch(
+                        &self.k.store,
+                        &[src.all(), rope, dst.all()],
+                        &[mode, heads as u32, hd as u32, pos0 as u32, cap, (hp.rope_dim / 2) as u32],
+                        [heads as u32, n as u32, 1],
+                    );
+                }
+                r.barrier();
+                let dst = if att_slices == 1 { &s.ao } else { &s.part };
+                r.dispatch(
+                    &self.k.flash,
+                    &[s.q.all(), aw.kc.all(), aw.vc.all(), dst.all(), s.attn_ml.all()],
+                    &[nh as u32, pos0 as u32, cap, att_slices as u32, n as u32, window_u, hp.attn_scale.to_bits()],
+                    [att_slices as u32, nkv as u32, n as u32],
+                );
+                r.barrier();
+                if att_slices > 1 {
+                    r.dispatch(
+                        &self.k.flash_combine,
+                        &[s.part.all(), s.attn_ml.all(), s.ao.all()],
+                        &[nh as u32, att_slices as u32, n as u32],
+                        [nh as u32, n as u32, 1],
+                    );
+                    r.barrier();
+                }
+                if hp.attn_gate {
+                    self.elt(&mut r, 6, &s.ao, &s.agate, &s.ao, n * qw, (0, 0.0));
+                    r.barrier();
+                }
+                    &aw.wo
+                }
+                Mixer::Delta(dw) => {
+                    let m = hp.ssm.expect("recurrent layer without SSM geometry");
+                    self.matmuls(
+                        &mut r,
+                        &[(&dw.qkv, hn, &s.dqkv), (&dw.z, hn, &s.dz), (&dw.alpha, hn, &s.dalpha), (&dw.beta, hn, &s.dbeta)],
+                        n,
+                    );
+                    r.dispatch(
+                        self.k.conv.as_ref().expect("conv kernel"),
+                        &[s.dqkv.all(), dw.conv.all(), dw.conv_state.all()],
+                        &[m.conv_dim() as u32, n as u32],
+                        [m.conv_dim().div_ceil(64) as u32, 1, 1],
+                    );
+                    r.barrier();
+                    r.dispatch(
+                        self.k.delta.as_ref().expect("delta kernel"),
+                        &[s.dqkv.all(), s.dalpha.all(), s.dbeta.all(), s.dz.all(), dw.a.all(), dw.dt.all(), dw.norm.all(), dw.s_state.all(), s.ao.all()],
+                        &[n as u32, m.nk as u32, m.nv as u32, hp.norm_eps.to_bits()],
+                        [m.nv as u32, 1, 1],
+                    );
+                    r.barrier();
+                    &dw.out
+                }
+            };
+            if let Some(post) = &l.post_attn {
+                // Gemma 3 normalises the branch output before the residual add
+                self.matmuls(&mut r, &[(wo, s.ao.all(), &s.tmp)], n);
+                self.norm(&mut r, &s.tmp, &post.w, None, &s.tmp, e, 0, n);
+                r.barrier();
+                self.add_norm(&mut r, (s.tmp.all(), 1), &l.ffn_norm, n);
+            } else {
+                let p = self.matmul_partial(&mut r, wo, s.ao.all(), n);
+                self.add_norm(&mut r, p, &l.ffn_norm, n);
+            }
+
+            let ffn_out = if l.cpu_ffn && n == 1 {
+                // hand the normed activations to the CPU, run its FFN, and resume
+                r.copy(s.hn.all(), s.cpu_x.all(), (e * 4) as u64);
+                end_segment(r, self.fence, &mut self.timing, &mut self.profile)?;
+                let t_cpu = std::time::Instant::now();
+                let x = unsafe { std::slice::from_raw_parts(s.cpu_x.ptr as *const f32, e) };
+                let mut y = vec![0f32; e];
+                cpu_ffn(&l.ffn, hp.ffn, x, &mut y);
+                unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), s.cpu_y.ptr as *mut f32, e) };
+                self.timing.cpu_ffn += t_cpu.elapsed();
+                r = begin_segment(&self.gpu, self.cb, prof_qp, self.timing.span)?;
+                r.copy(s.cpu_y.all(), s.tmp.all(), (e * 4) as u64);
+                (s.tmp.all(), 1)
+            } else {
+                self.feed_forward(&mut r, &l.ffn, n)
+            };
+            // the next layer's attention norm, or the output norm after the last layer
+            let next = self.layers.get(il + 1).map_or(&self.out_norm, |l| &l.attn_norm);
+            if let Some(post) = &l.post_ffn {
+                if ffn_out.1 > 1 {
+                    self.reduce(&mut r, ffn_out.0, &s.tmp, e, ffn_out.1, n);
+                    r.barrier();
+                }
+                self.norm(&mut r, &s.tmp, &post.w, None, &s.tmp, e, 0, n);
+                r.barrier();
+                self.add_norm(&mut r, (s.tmp.all(), 1), next, n);
+            } else {
+                self.add_norm(&mut r, ffn_out, next, n);
+            }
+            hn_ready = true;
+        }
+        if want_logits {
+            // hn holds the output-normed rows of every token; only the last is projected
+            let last = s.hn.at(((n - 1) * e * 4) as u64);
+            self.matmuls(&mut r, &[(&self.output, last, &s.logits)], 1);
+            r.copy(s.logits.all(), s.readback.all(), (hp.n_vocab * 4) as u64);
+        }
+        for (k, &row) in rows.iter().enumerate() {
+            r.copy(s.hn.at((row * e * 4) as u64), s.hidden_rb.at((k * e * 4) as u64), (e * 4) as u64);
+        }
+        end_segment(r, self.fence, &mut self.timing, &mut self.profile)?;
+        self.timing.submits += 1;
+        // everything but GPU waits and CPU FFN work is recording time
+        self.timing.record += t_rec.elapsed() - (self.timing.wait - wait0) - (self.timing.cpu_ffn - cpu0);
+        self.history.extend_from_slice(tokens);
+        Ok(())
+    }
+
+    /// Time the single-vector matmul on each first-layer matrix and the output
+    /// projection, at several slice counts. Reports effective weight bandwidth.
+    pub fn matbench(&mut self) -> Result<()> {
+        const REPS: usize = 64;
+        let (l, a) = self.probe_layer();
+        let mut ms: Vec<&Matrix> = a.qkv.iter().collect();
+        ms.push(&a.wo);
+        if let FeedForward::Gated { gate, up, down } = &l.ffn {
+            ms.extend([gate, up, down]);
+        }
+        ms.push(&self.output);
+        let max_rows = ms.iter().map(|m| m.rows).max().unwrap_or(0);
+        let y = self.gpu.alloc((max_rows * 64 * 4) as u64, Mem::Device)?;
+        let qp = self.gpu.query_pool()?;
+        // ~0.5 s of load first so the GPU and memory clocks are at their top state
+        {
+            let o = &self.output;
+            let mut r = Rec::begin(&self.gpu, self.cb, None)?;
+            for _ in 0..250 {
+                r.dispatch(
+                    &self.k.matmul[o.fmt as usize][0],
+                    &[o.buf.all(), self.s.mid.all(), y.all()],
+                    &[(o.cols / repack::BLOCK) as u32, (o.cols / repack::BLOCK) as u32, (o.cols / 4) as u32, o.rows as u32, 1],
+                    [o.rows.div_ceil(repack::TILE) as u32, 1, 1],
+                );
+                r.barrier();
+            }
+            r.end()?;
+            self.gpu.submit(self.cb, self.fence)?;
+            self.gpu.wait(self.fence)?;
+        }
+        println!("{:<26} {:>5} {:>11} {:>6} {:>6} {:>9} {:>8}", "matrix", "fmt", "rows x cols", "slices", "waves", "us/call", "GB/s");
+        for m in ms {
+            let bytes = repack::packed_bytes(m.fmt, m.rows, m.cols) as f64;
+            let n_blocks = m.cols / repack::BLOCK;
+            let tiles = m.rows.div_ceil(repack::TILE);
+            let tuned = slices_for(m.rows, m.cols, false).1;
+            for want in [1usize, 2, 3, 4, 6, 8, 12, 16] {
+                if want > n_blocks {
+                    break;
+                }
+                let bps = n_blocks.div_ceil(want);
+                let n_slices = n_blocks.div_ceil(bps);
+                if n_slices != want {
+                    continue;
+                }
+                let mut r = Rec::begin(&self.gpu, self.cb, Some(qp))?;
+                for _ in 0..REPS {
+                    r.dispatch(
+                        &self.k.matmul[m.fmt as usize][0],
+                        &[m.buf.all(), self.s.mid.all(), y.all()],
+                        &[n_blocks as u32, bps as u32, (m.cols / 4) as u32, m.rows as u32, 1],
+                        [tiles as u32, n_slices as u32, 1],
+                    );
+                }
+                let names = r.end()?.unwrap_or_default();
+                self.gpu.submit(self.cb, self.fence)?;
+                self.gpu.wait(self.fence)?;
+                let ts = self.gpu.timestamps(qp, names.len() + 1)?;
+                // skip the first call (cold caches, clock ramp)
+                let us = (ts[names.len()] - ts[1]) as f64 * self.gpu.ts_period_ns as f64 * 1e-3 / (REPS - 1) as f64;
+                println!(
+                    "{:<26} {:>5} {:>5}x{:<5} {:>5}{} {:>6} {:>9.1} {:>8.1}",
+                    m.name,
+                    format!("{:?}", m.fmt),
+                    m.rows,
+                    m.cols,
+                    n_slices,
+                    if n_slices == tuned { "*" } else { " " },
+                    tiles * n_slices,
+                    us,
+                    bytes / us * 1e-3
+                );
+            }
+        }
+        self.gpu.free(y);
+        Ok(())
+    }
+
+    /// Run the first layer's matrices and the output projection on the GPU and
+    /// compare with the CPU reference decoder. Returns the worst relative error.
+    pub fn selftest(&mut self) -> Result<f32> {
+        let (l, a) = self.probe_layer();
+        let mut matrices: Vec<&Matrix> = a.qkv.iter().collect();
+        matrices.push(&a.wo);
+        match &l.ffn {
+            FeedForward::Gated { gate, up, down } => matrices.extend([gate, up, down]),
+            FeedForward::Plain { up, down } => matrices.extend([up, down]),
+            FeedForward::Experts { .. } => {}
+        }
+        matrices.push(&self.output);
+        // reordered rows have no one-to-one counterpart in the file
+        matrices.retain(|m| !m.permuted && !m.name.ends_with(']'));
+
+        let max_cols = matrices.iter().map(|m| m.cols).max().unwrap_or(0);
+        let x_in = self.gpu.alloc((N_BATCH * max_cols * 4) as u64, Mem::Host)?;
+        let y_out = self.gpu.alloc((N_BATCH * self.hp.n_vocab * 4) as u64, Mem::Host)?;
+        let y_dev = self.gpu.alloc((N_BATCH * self.hp.n_vocab * 4) as u64, Mem::Device)?;
+        let mut worst = 0.0f32;
+        for m in matrices {
+            let t = self.gguf.tensor(&m.name).context("missing tensor")?;
+            let x = unsafe { std::slice::from_raw_parts_mut(x_in.ptr as *mut f32, N_BATCH * max_cols) };
+            for (i, v) in x.iter_mut().enumerate() {
+                *v = ((i as f32) * 0.7391).sin();
+            }
+            // The output projection only ever runs on one vector.
+            let widths: &[usize] = if m.name == self.output.name { &[1] } else { &[1, 3, 13, N_BATCH] };
+            for &n_tok in widths {
+                let n_out = n_tok * m.rows;
+                let mut r = Rec::begin(&self.gpu, self.cb, None)?;
+                self.matmuls(&mut r, &[(m, x_in.all(), &y_dev)], n_tok);
+                r.copy(y_dev.all(), y_out.all(), (n_out * 4) as u64);
+                r.end()?;
+                self.gpu.submit(self.cb, self.fence)?;
+                self.gpu.wait(self.fence)?;
+                let got = unsafe { std::slice::from_raw_parts(y_out.ptr as *const f32, n_out) };
+                let data = self.gguf.data(t);
+                let rb = data.len() / m.rows;
+                let mut row = vec![0.0f32; m.cols];
+                let (mut err, mut norm) = (0.0f64, 0.0f64);
+                for rr in (0..m.rows).step_by((m.rows / 512).max(1)).chain([m.rows - 1]) {
+                    repack::dequantize_row(t.ty, &data[rr * rb..(rr + 1) * rb], &mut row)?;
+                    for tk in 0..n_tok {
+                        let xs = &x[tk * m.cols..(tk + 1) * m.cols];
+                        let want: f64 = row.iter().zip(xs).map(|(&a, &b)| a as f64 * b as f64).sum();
+                        err += (got[tk * m.rows + rr] as f64 - want).powi(2);
+                        norm += want * want;
+                    }
+                }
+                let rel = (err / norm).sqrt() as f32;
+                println!("{:<28} {:?} {:>6}x{:<5} n={n_tok}: rel err {rel:.2e}", m.name, m.fmt, m.rows, m.cols);
+                worst = worst.max(if rel.is_nan() { f32::INFINITY } else { rel });
+            }
+        }
+        for b in [x_in, y_out, y_dev] {
+            self.gpu.free(b);
+        }
+        if crate::cpu::available() {
+            worst = worst.max(self.selftest_cpu()?);
+        }
+        Ok(worst)
+    }
+
+    /// The CPU kernel against the reference decoder, on every matrix of layer 0
+    /// and the output projection (repacked on the fly). Also reports its speed.
+    fn selftest_cpu(&self) -> Result<f32> {
+        let (l, a) = self.probe_layer();
+        let mut ms: Vec<&Matrix> = a.qkv.iter().collect();
+        ms.push(&a.wo);
+        if let FeedForward::Gated { gate, up, down } | FeedForward::Plain { up: gate, down: up @ down } = &l.ffn {
+            ms.extend([gate, up, down]);
+        }
+        ms.push(&self.output);
+        // the CPU kernel does not read Q8_0 (such matrices never leave the GPU)
+        ms.retain(|m| !m.permuted && !m.name.ends_with(']') && m.fmt != Fmt::Q80);
+        let mut worst = 0.0f32;
+        for m in ms {
+            let t = self.gguf.tensor(&m.name).context("missing tensor")?;
+            let data = self.gguf.data(t);
+            let mut packed = vec![0u8; repack::packed_bytes(m.fmt, m.rows, m.cols)];
+            repack::repack(m.fmt, m.rows, m.cols, data, &mut packed);
+            let x: Vec<f32> = (0..m.cols).map(|i| (i as f32 * 0.7391).sin()).collect();
+            let mut y = vec![0f32; m.rows];
+            crate::cpu::matvec(m.fmt, &packed, m.rows, m.cols, &x, &mut y); // warm
+            let reps = 10;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                crate::cpu::matvec(m.fmt, &packed, m.rows, m.cols, &x, &mut y);
+            }
+            let secs = t0.elapsed().as_secs_f64() / reps as f64;
+            let rb = data.len() / m.rows;
+            let mut row = vec![0f32; m.cols];
+            let (mut err, mut norm) = (0f64, 0f64);
+            for rr in (0..m.rows).step_by((m.rows / 512).max(1)).chain([m.rows - 1]) {
+                repack::dequantize_row(t.ty, &data[rr * rb..(rr + 1) * rb], &mut row)?;
+                let want: f64 = row.iter().zip(&x).map(|(&a, &b)| a as f64 * b as f64).sum();
+                err += (y[rr] as f64 - want).powi(2);
+                norm += want * want;
+            }
+            let rel = (err / norm).sqrt() as f32;
+            println!(
+                "cpu {:<24} {:?} {:>6}x{:<5}: rel err {rel:.2e}  {:>6.0} us  {:>5.1} GB/s",
+                m.name,
+                m.fmt,
+                m.rows,
+                m.cols,
+                secs * 1e6,
+                packed.len() as f64 / secs * 1e-9
+            );
+            worst = worst.max(if rel.is_nan() { f32::INFINITY } else { rel });
+        }
+        Ok(worst)
+    }
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        // The process owns the device for its whole life; just make sure it is idle.
+        unsafe {
+            let _ = self.gpu.device.device_wait_idle();
+        }
+    }
+}

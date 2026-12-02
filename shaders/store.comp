@@ -1,0 +1,35 @@
+#version 450
+// RoPE + KV cache write. One workgroup per (head, token).
+//  mode 0: rotate Q in place (dst aliases src)
+//  mode 1: rotate K, pack to f16 into the tiled K cache
+//  mode 2: pack V to f16 into the V cache
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer S { float src[]; };
+layout(set = 0, binding = 1) readonly buffer T { vec2 cs[]; }; // [tok][n_rot] (cos, sin)
+layout(set = 0, binding = 2) buffer D { uint dst[]; };
+layout(push_constant) uniform P { uint mode; uint n_heads; uint hd; uint pos0; uint n_ctx; uint n_rot; };
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint pos = pos0 + t;
+    uint half_d = hd / 2u;
+    for (uint p = gl_LocalInvocationID.x; p < half_d; p += 64u) {
+        uint i = (t * n_heads + h) * hd + 2u * p;
+        vec2 v = vec2(src[i], src[i + 1u]);
+        if (mode != 2u && p < n_rot) { // partial RoPE leaves the rest as is
+            vec2 r = cs[t * n_rot + p];
+            v = vec2(v.x * r.x - v.y * r.y, v.x * r.y + v.y * r.x);
+        }
+        if (mode == 0u) {
+            dst[i] = floatBitsToUint(v.x);
+            dst[i + 1u] = floatBitsToUint(v.y);
+        } else if (mode == 1u) {
+            // [kv head][pos/64][uvec4 index][pos%64][4 words]
+            uint tiles = n_ctx / 64u;
+            uint q = (h * tiles + pos / 64u) * (hd / 8u) + p / 4u;
+            dst[(q * 64u + pos % 64u) * 4u + p % 4u] = packHalf2x16(v);
+        } else {
+            dst[(h * n_ctx + pos) * half_d + p] = packHalf2x16(v);
+        }
+    }
+}

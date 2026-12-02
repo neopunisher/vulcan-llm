@@ -1,0 +1,342 @@
+mod arch;
+mod cpu;
+mod decide;
+mod engine;
+mod gguf;
+mod kev;
+mod lfm2;
+mod model;
+mod qwen35;
+mod repack;
+mod requant;
+mod sampler;
+mod server;
+mod tokenizer;
+mod vk;
+
+use anyhow::{bail, ensure, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use engine::{Engine, Request, Stats};
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::time::Instant;
+use tokenizer::{Message, Tokenizer};
+
+const DEFAULT_MODELS: &str = "/mnt/seagate/Code/models";
+
+/// LLM inference on a Radeon R9 380 with hand-written Vulkan kernels.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Args)]
+struct ModelArgs {
+    /// GGUF path, or part of a file name in $VULCAN_MODELS
+    model: String,
+    /// Context length in tokens
+    #[arg(short, long, default_value_t = 2048)]
+    ctx: usize,
+    /// Cap VRAM use (MiB); the rest of the model spills to system RAM
+    #[arg(long)]
+    vram_limit: Option<u64>,
+    /// Don't run any of the model on the CPU, even when it does not fit in VRAM
+    #[arg(long)]
+    gpu_only: bool,
+}
+
+#[derive(Args)]
+struct SampleArgs {
+    /// 0 = greedy
+    #[arg(long, default_value_t = 0.8)]
+    temp: f32,
+    #[arg(long, default_value_t = 40)]
+    top_k: usize,
+    #[arg(long, default_value_t = 0.95)]
+    top_p: f32,
+    #[arg(long, default_value_t = 0.05)]
+    min_p: f32,
+    #[arg(long, default_value_t = 1.0)]
+    repeat_penalty: f32,
+    #[arg(long)]
+    seed: Option<u64>,
+}
+
+impl SampleArgs {
+    fn params(&self) -> sampler::Params {
+        sampler::Params {
+            temperature: self.temp,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            min_p: self.min_p,
+            repeat_penalty: self.repeat_penalty,
+            seed: self.seed,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// One prompt, or an interactive chat when no prompt is given
+    Run {
+        #[command(flatten)]
+        m: ModelArgs,
+        prompt: Option<String>,
+        /// Plain completion: no chat template
+        #[arg(long)]
+        raw: bool,
+        /// Maximum tokens to generate
+        #[arg(short)]
+        n: Option<usize>,
+        #[command(flatten)]
+        s: SampleArgs,
+    },
+    /// HTTP API: Ollama-style /api/* and OpenAI-style /v1/chat/completions
+    Serve {
+        #[command(flatten)]
+        m: ModelArgs,
+        #[arg(long, default_value = "127.0.0.1:11434")]
+        addr: String,
+        /// Model name reported on /v1 (like llama-server's --alias)
+        #[arg(long)]
+        alias: Option<String>,
+    },
+    /// Measure prompt and generation speed
+    Bench {
+        #[command(flatten)]
+        m: ModelArgs,
+        #[arg(short, long, default_value_t = 512)]
+        prompt_tokens: usize,
+        #[arg(short, default_value_t = 128)]
+        n: usize,
+        /// Per-kernel GPU time
+        #[arg(long)]
+        profile: bool,
+    },
+    /// Check GPU matrix kernels against a CPU reference
+    Selftest {
+        #[command(flatten)]
+        m: ModelArgs,
+    },
+    /// Bandwidth of the single-token matmul per matrix and slice count
+    Matbench {
+        #[command(flatten)]
+        m: ModelArgs,
+    },
+    /// Rewrite a GGUF with its 2-D Q4_K / Q6_K / Q4_0 matrices as Q8_0 (for testing the Q8_0 kernel)
+    Requant { input: PathBuf, output: PathBuf },
+    /// Print token ids
+    Tokenize { model: String, text: String },
+    /// Qwen3.5 reference decoder on the CPU: top, gen
+    #[command(hide = true)]
+    Qwen35 { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
+    /// LFM2 decision models on the CPU: selftest, top, decide (see docs/lfm2-notes.md)
+    #[command(hide = true)]
+    Lfm2 { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
+}
+
+fn resolve(model: &str) -> Result<PathBuf> {
+    let direct = PathBuf::from(model);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let dir = std::env::var("VULCAN_MODELS").unwrap_or_else(|_| DEFAULT_MODELS.into());
+    let needle = model.to_lowercase();
+    let mut hits: Vec<_> = std::fs::read_dir(&dir)
+        .with_context(|| format!("reading {dir}"))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "gguf"))
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains(&needle)))
+        .collect();
+    hits.sort();
+    match hits.len() {
+        1 => Ok(hits.remove(0)),
+        0 => bail!("no model matching '{model}' in {dir}"),
+        _ => bail!("'{model}' is ambiguous: {hits:?}"),
+    }
+}
+
+fn load(a: &ModelArgs) -> Result<Engine> {
+    let path = resolve(&a.model)?;
+    let name = path.file_stem().context("bad model path")?.to_string_lossy().to_lowercase();
+    let t0 = Instant::now();
+    let g = gguf::Gguf::open(&path)?;
+    let tok = Tokenizer::from_gguf(&g)?;
+    let model = model::Model::load(g, name, &model::LoadOptions { n_ctx: a.ctx, vram_limit_mib: a.vram_limit, gpu_only: a.gpu_only })?;
+    eprintln!(
+        "{} on {} ({} CUs): {} layers, ctx {}, {} MiB VRAM + {} MiB system RAM{}, loaded in {:.1}s",
+        model.name,
+        model.gpu.name,
+        model.gpu.cu_count,
+        model.hp.n_layer,
+        model.n_ctx,
+        model.vram_bytes >> 20,
+        model.host_bytes >> 20,
+        if model.cpu_layers > 0 {
+            format!(" + {} MiB on the CPU (FFN of the last {} layers)", model.cpu_bytes >> 20, model.cpu_layers)
+        } else {
+            String::new()
+        },
+        t0.elapsed().as_secs_f32()
+    );
+    if model.host_bytes > 0 {
+        eprintln!("warning: part of the model is outside VRAM; expect it to be much slower");
+    }
+    Ok(Engine { model, tok })
+}
+
+fn print_stats(s: &Stats) {
+    let rate = |n: usize, d: std::time::Duration| n as f64 / d.as_secs_f64().max(1e-9);
+    let fresh = s.prompt_tokens - s.cached_tokens;
+    eprintln!(
+        "\n[prompt {fresh} tok ({} cached) {:.1} tok/s | gen {} tok {:.1} tok/s | {}]",
+        s.cached_tokens,
+        rate(fresh, s.prompt_time),
+        s.gen_tokens,
+        rate(s.gen_tokens, s.gen_time),
+        s.done_reason
+    );
+}
+
+fn print_chunk(t: &str) -> bool {
+    let mut o = std::io::stdout().lock();
+    o.write_all(t.as_bytes()).and_then(|_| o.flush()).is_ok()
+}
+
+fn run(mut e: Engine, prompt: Option<String>, raw: bool, n: Option<usize>, params: sampler::Params) -> Result<()> {
+    if let Some(p) = prompt {
+        let tokens = if raw {
+            e.tok.prompt(&p)?
+        } else {
+            e.tok.chat(&[Message { role: "user".into(), content: p }])?
+        };
+        let s = e.generate(&Request { tokens, params, max_tokens: n, stop: vec![] }, &mut print_chunk)?;
+        print_stats(&s);
+        return Ok(());
+    }
+    ensure!(!raw, "--raw needs a prompt");
+    eprintln!("chat mode: /reset clears history, /bye or Ctrl-D quits");
+    let mut history: Vec<Message> = Vec::new();
+    let mut lines = std::io::stdin().lock().lines();
+    loop {
+        eprint!("\n>>> ");
+        let Some(line) = lines.next() else { break };
+        let line = line?;
+        match line.trim() {
+            "" => continue,
+            "/bye" => break,
+            "/reset" => {
+                history.clear();
+                continue;
+            }
+            _ => {}
+        }
+        history.push(Message { role: "user".into(), content: line });
+        let tokens = e.tok.chat(&history)?;
+        let mut answer = String::new();
+        let req = Request { tokens, params: params.clone(), max_tokens: n, stop: vec![] };
+        match e.generate(&req, &mut |t| {
+            answer.push_str(t);
+            print_chunk(t)
+        }) {
+            Ok(s) => {
+                print_stats(&s);
+                history.push(Message { role: "assistant".into(), content: answer });
+            }
+            Err(err) => {
+                eprintln!("error: {err:#}");
+                history.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bench(mut e: Engine, n_prompt: usize, n_gen: usize, profile: bool) -> Result<()> {
+    ensure!(n_prompt >= 1 && n_gen >= 1 && n_prompt + n_gen <= e.model.n_ctx, "prompt + n must fit in --ctx");
+    let vocab = e.model.hp.n_vocab as u32;
+    let prompt: Vec<u32> = (0..n_prompt as u32).map(|i| (1000 + i * 7919) % vocab.min(100_000)).collect();
+    e.model.eval(&prompt[..n_prompt.min(model::N_BATCH)])?; // warm-up: clocks and first-use costs
+    e.model.truncate(0);
+    if profile {
+        e.model.enable_profile()?;
+    }
+    let t = Instant::now();
+    e.model.eval(&prompt)?;
+    let tp = t.elapsed().as_secs_f64();
+    println!("prompt: {n_prompt} tokens in {tp:.2}s = {:.1} tok/s", n_prompt as f64 / tp);
+    if !profile {
+        e.model.enable_timing()?;
+    }
+    let mut sampler = sampler::Sampler::new(sampler::Params::default());
+    let mut t_sample = std::time::Duration::ZERO;
+    let mut seen = prompt.clone();
+    let t = Instant::now();
+    for i in 0..n_gen {
+        let mut logits = e.model.eval(&[prompt[i % n_prompt]])?;
+        let ts = Instant::now();
+        seen.push(sampler.sample(&mut logits, &seen));
+        t_sample += ts.elapsed();
+    }
+    let tg = t.elapsed().as_secs_f64();
+    println!("gen:    {n_gen} tokens in {tg:.2}s = {:.1} tok/s", n_gen as f64 / tg);
+    if !profile {
+        let tm = &e.model.timing;
+        let per = |d: std::time::Duration| d.as_secs_f64() * 1e3 / n_gen as f64;
+        println!(
+            "per token: wall {:.2} ms = gpu busy {:.2} + cpu ffn {:.2} + cpu inputs {:.2} + record {:.2} + submit/wait gap {:.2} + logits copy {:.2} + sampling {:.2} ms",
+            tg * 1e3 / n_gen as f64,
+            tm.gpu_ms / tm.submits.max(1) as f64,
+            per(tm.cpu_ffn),
+            per(tm.inputs),
+            per(tm.record),
+            per(tm.wait) - tm.gpu_ms / tm.submits.max(1) as f64,
+            per(tm.logits),
+            per(t_sample)
+        );
+    }
+    if let Some(p) = e.model.profile_ms() {
+        let total: f64 = p.values().sum();
+        let mut rows: Vec<_> = p.iter().collect();
+        rows.sort_by(|a, b| b.1.total_cmp(a.1));
+        println!("\nGPU time by kernel ({total:.0} ms total, prompt + gen):");
+        for (name, ms) in rows {
+            println!("  {name:<18} {ms:>9.1} ms  {:>5.1}%", ms / total * 100.0);
+        }
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Run { m, prompt, raw, n, s } => run(load(&m)?, prompt, raw, n, s.params()),
+        Cmd::Serve { m, addr, alias } => {
+            let default = resolve(&m.model)?;
+            let opts = (m.ctx, m.vram_limit, m.gpu_only);
+            let loader = move |p: &std::path::Path| {
+                let a = ModelArgs { model: p.to_string_lossy().into_owned(), ctx: opts.0, vram_limit: opts.1, gpu_only: opts.2 };
+                load(&a)
+            };
+            server::serve(default, alias, &addr, Box::new(loader))
+        }
+        Cmd::Bench { m, prompt_tokens, n, profile } => bench(load(&m)?, prompt_tokens, n, profile),
+        Cmd::Selftest { m } => {
+            let worst = load(&m)?.model.selftest()?;
+            ensure!(worst < 1e-2, "selftest FAILED (worst relative error {worst:.2e})");
+            println!("selftest passed (worst relative error {worst:.2e})");
+            Ok(())
+        }
+        Cmd::Matbench { m } => load(&m)?.model.matbench(),
+        Cmd::Lfm2 { args } => lfm2::cli(&args),
+        Cmd::Qwen35 { args } => qwen35::cli(&args),
+        Cmd::Requant { input, output } => requant::requant(&input, &output),
+        Cmd::Tokenize { model, text } => {
+            let tok = Tokenizer::from_gguf(&gguf::Gguf::open(&resolve(&model)?)?)?;
+            println!("{:?}", tok.prompt(&text)?);
+            Ok(())
+        }
+    }
+}

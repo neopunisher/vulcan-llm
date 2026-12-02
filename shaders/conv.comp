@@ -1,0 +1,29 @@
+#version 450
+// Causal depthwise conv + SiLU over the tokens of a chunk, in place, one thread
+// per channel. The last K-1 inputs of every channel persist in `tail`.
+//   x:    [tok][ch]      (read, then overwritten with the output)
+//   w:    [ch][K]        the last tap multiplies the current input
+//   tail: [ch][K-1]
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint K = 4;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) buffer T { float tail[]; };
+layout(push_constant) uniform P { uint ch; uint n_tok; };
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= ch) return;
+    float tl[K - 1];
+    float wt[K];
+    for (uint j = 0; j < K - 1u; j++) tl[j] = tail[c * (K - 1u) + j];
+    for (uint j = 0; j < K; j++) wt[j] = w[c * K + j];
+    for (uint t = 0; t < n_tok; t++) {
+        float v = x[t * ch + c];
+        float acc = wt[K - 1u] * v;
+        for (uint j = 0; j < K - 1u; j++) acc += wt[j] * tl[j];
+        x[t * ch + c] = acc / (1.0 + exp(-acc));
+        for (uint j = 0; j + 1u < K - 1u; j++) tl[j] = tl[j + 1u];
+        tl[K - 2u] = v;
+    }
+    for (uint j = 0; j < K - 1u; j++) tail[c * (K - 1u) + j] = tl[j];
+}

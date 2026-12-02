@@ -1,0 +1,29 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Router, part 2: pick the K most probable experts per token and renormalise
+// their softmax weights. One wave per token, one lane per expert.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint NE = 40;
+layout(constant_id = 1) const uint K = 8;
+layout(set = 0, binding = 0) readonly restrict buffer L { float logits[]; };
+layout(set = 0, binding = 1) writeonly restrict buffer I { uint ids[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer O { float weight[]; };
+shared float logit[64];
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint e = gl_LocalInvocationID.x;
+    float l = e < NE ? logits[t * NE + e] : -3.4e38;
+    logit[e] = l;
+    barrier();
+    uint rank = 0;
+    for (uint o = 0; o < NE; o++)
+        if (logit[o] > l || (logit[o] == l && o < e)) rank++;
+    bool chosen = e < NE && rank < K;
+    float top = subgroupMax(l);
+    float p = chosen ? exp(l - top) : 0.0;
+    float sum = subgroupAdd(p);
+    if (chosen) {
+        ids[t * K + rank] = e;
+        weight[t * K + rank] = p / sum;
+    }
+}

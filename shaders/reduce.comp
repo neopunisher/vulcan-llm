@@ -1,0 +1,14 @@
+#version 450
+// Sum the per-slice partial results of matmul / attend.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly restrict buffer A { float a[]; };
+layout(set = 0, binding = 1) writeonly restrict buffer O { float o[]; };
+layout(push_constant) uniform P { uint n_rows; uint n_slices; uint n_tok; };
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    if (row >= n_rows) return;
+    float s = 0.0;
+    for (uint k = 0; k < n_slices; k++) s += a[(k * n_tok + t) * n_rows + row];
+    o[t * n_rows + row] = s;
+}

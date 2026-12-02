@@ -1,0 +1,35 @@
+#version 450
+// Merge the per-split partials of flash.comp: rescale each split to the global
+// maximum, sum, normalise. One wave per (head, token); lane = dimension pair.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HD = 128;
+const uint PPL = (HD / 2u + 63u) / 64u;
+layout(set = 0, binding = 0) readonly restrict buffer O { vec2 o_in[]; };
+layout(set = 0, binding = 1) readonly restrict buffer ML { vec2 ml[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer A { vec2 ao[]; };
+layout(push_constant) uniform P { uint n_head; uint n_splits; uint n_tok; };
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    float mx = -3.4e38;
+    for (uint s = 0; s < n_splits; s++) mx = max(mx, ml[(s * n_tok + t) * n_head + h].x);
+    float sum = 0.0;
+    vec2 acc[PPL];
+    for (uint c = 0; c < PPL; c++) acc[c] = vec2(0.0);
+    for (uint s = 0; s < n_splits; s++) {
+        uint slot = (s * n_tok + t) * n_head + h;
+        vec2 e = ml[slot];
+        float w = exp(e.x - mx); // empty splits carry -1e30 and l = 0
+        sum += w * e.y;
+        for (uint c = 0; c < PPL; c++) {
+            uint pair = lane + 64u * c;
+            if (pair < HD / 2u) acc[c] += w * o_in[slot * (HD / 2u) + pair];
+        }
+    }
+    float inv = 1.0 / sum;
+    for (uint c = 0; c < PPL; c++) {
+        uint pair = lane + 64u * c;
+        if (pair < HD / 2u) ao[(t * n_head + h) * (HD / 2u) + pair] = acc[c] * inv;
+    }
+}

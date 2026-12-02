@@ -1,0 +1,80 @@
+#version 450
+// Gated delta rule over the tokens of a chunk, one workgroup per value head.
+// Thread j owns column j of the head's (DK x DV) state and keeps it in registers.
+//   per token:  S <- exp(g) S ;  d = beta (v - S^T k) ;  S += k d^T ;  o = S^T q
+//   then o <- rmsnorm(o) * norm_w * silu(z)
+// q and k are L2-normalised per head (q also scaled by DK^-0.5). Key heads are
+// shared by nv/nk value heads.
+layout(local_size_x = 128) in;
+const uint DK = 128;
+const uint DV = 128;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };      // [tok][q | k | v] after conv
+layout(set = 0, binding = 1) readonly buffer AL { float alpha[]; }; // [tok][nv]
+layout(set = 0, binding = 2) readonly buffer BE { float beta[]; };  // [tok][nv]
+layout(set = 0, binding = 3) readonly buffer Z { float z[]; };      // [tok][nv*DV]
+layout(set = 0, binding = 4) readonly buffer A { float a[]; };      // [nv]   -exp(A_log)
+layout(set = 0, binding = 5) readonly buffer DT { float dt_bias[]; };
+layout(set = 0, binding = 6) readonly buffer NW { float norm_w[]; }; // [DV]
+layout(set = 0, binding = 7) buffer S { float state[]; };           // [nv][DK][DV]
+layout(set = 0, binding = 8) writeonly buffer O { float o[]; };     // [tok][nv*DV]
+layout(push_constant) uniform P { uint n_tok; uint nk; uint nv; float eps; };
+shared float qs[DK];
+shared float ks[DK];
+shared float os[DV];
+shared float tot[3];
+float softplus(float v) { return max(v, 0.0) + log(1.0 + exp(-abs(v))); }
+float silu(float v) { return v / (1.0 + exp(-v)); }
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    uint j = gl_LocalInvocationID.x;
+    uint hk = hv * nk / nv;
+    uint key_dim = nk * DK;
+    uint value_dim = nv * DV;
+    uint conv_dim = 2u * key_dim + value_dim;
+    float s[DK];
+    for (uint i = 0; i < DK; i++) s[i] = state[(hv * DK + i) * DV + j];
+    for (uint t = 0; t < n_tok; t++) {
+        uint base = t * conv_dim;
+        float qv = x[base + hk * DK + j];
+        float kv_ = x[base + key_dim + hk * DK + j];
+        // workgroup sums of q^2 and k^2 (two subgroups of 64 on GCN; use shared memory)
+        qs[j] = qv * qv;
+        ks[j] = kv_ * kv_;
+        barrier();
+        if (j == 0u) {
+            float sq = 0.0, sk = 0.0;
+            for (uint i = 0; i < DK; i++) { sq += qs[i]; sk += ks[i]; }
+            tot[0] = sq;
+            tot[1] = sk;
+        }
+        barrier();
+        float qn = qv * inversesqrt(tot[0] + 1e-6) * inversesqrt(float(DK));
+        float kn = kv_ * inversesqrt(tot[1] + 1e-6);
+        barrier();
+        qs[j] = qn;
+        ks[j] = kn;
+        barrier();
+        float vj = x[base + 2u * key_dim + hv * DV + j];
+        float g = softplus(alpha[t * nv + hv] + dt_bias[hv]) * a[hv];
+        float decay = exp(g);
+        float bt = 1.0 / (1.0 + exp(-beta[t * nv + hv]));
+        float kvm = 0.0;
+        for (uint i = 0; i < DK; i++) { s[i] *= decay; kvm += s[i] * ks[i]; }
+        float d = (vj - kvm) * bt;
+        float oj = 0.0;
+        for (uint i = 0; i < DK; i++) { s[i] += ks[i] * d; oj += s[i] * qs[i]; }
+        // gated RMSNorm over the head's DV outputs
+        os[j] = oj * oj;
+        barrier();
+        if (j == 0u) {
+            float so = 0.0;
+            for (uint i = 0; i < DV; i++) so += os[i];
+            tot[2] = so;
+        }
+        barrier();
+        float inv = inversesqrt(tot[2] / float(DV) + eps);
+        o[t * value_dim + hv * DV + j] = oj * inv * norm_w[j] * silu(z[t * value_dim + hv * DV + j]);
+        barrier();
+    }
+    for (uint i = 0; i < DK; i++) state[(hv * DK + i) * DV + j] = s[i];
+}

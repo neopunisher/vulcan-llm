@@ -1,0 +1,48 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Matmul where each (token, slot) uses the expert chosen by the router.
+// Workgroup = (row tile, slot, token).
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint FMT = 0;
+layout(constant_id = 1) const uint K = 8; // experts used per token
+
+layout(set = 0, binding = 0) readonly restrict buffer W { uvec4 w[]; };
+layout(set = 0, binding = 1) readonly restrict buffer X { vec4 x[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer Y { float y[]; };
+layout(set = 0, binding = 3) readonly restrict buffer I { uint ids[]; };
+
+layout(push_constant) uniform P {
+    uint n_blocks;
+    uint w_stride;  // uvec4 per expert
+    uint x_tok;     // vec4 between tokens
+    uint x_slot;    // vec4 between slots (0 = all slots share one input)
+    uint n_rows;
+};
+
+float acc;
+uint xbase;
+
+#define EMIT(col, a0, a1, a2, a3, a4, a5, a6, a7) { \
+    uint i = xbase + col; \
+    acc += dot(a0, x[i]) + dot(a1, x[i + 1u]) + dot(a2, x[i + 2u]) + dot(a3, x[i + 3u]) \
+         + dot(a4, x[i + 4u]) + dot(a5, x[i + 5u]) + dot(a6, x[i + 6u]) + dot(a7, x[i + 7u]); \
+}
+
+#include "weights.glsl"
+
+void main() {
+    uint tile = gl_WorkGroupID.x;
+    uint slot = gl_WorkGroupID.y;
+    uint t = gl_WorkGroupID.z;
+    uint lane = gl_LocalInvocationID.x;
+    uint rec = record_size();
+    uint start = ids[t * K + slot] * w_stride;
+    xbase = t * x_tok + slot * x_slot;
+    acc = 0.0;
+    for (uint b = 0; b < n_blocks; b++) {
+        uint base = start + (tile * n_blocks + b) * rec * 64u + lane;
+        BLOCK_DOT(base, b)
+    }
+    uint row = tile * 64u + lane;
+    if (row < n_rows) y[(t * K + slot) * n_rows + row] = acc;
+}
