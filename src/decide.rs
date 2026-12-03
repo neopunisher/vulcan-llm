@@ -479,8 +479,8 @@ impl Store {
 
 // ----------------------------------------------------------- reading codes
 
-/// Logits of the option codes for one question in one display order.
-fn read_codes(engine: &mut Engine, evidence: &str, q: &Question, order: &[usize], code_ids: &[u32], think: &[u32]) -> Result<Vec<f64>> {
+/// The prompt for one question in one display order.
+fn code_prompt(engine: &Engine, evidence: &str, q: &Question, order: &[usize], think: &[u32]) -> Result<Vec<u32>> {
     let msgs = [
         Message { role: "system".into(), content: SYSTEM_PROMPT.into() },
         Message { role: "user".into(), content: user_message(evidence, &render_question(q, order)) },
@@ -488,10 +488,95 @@ fn read_codes(engine: &mut Engine, evidence: &str, q: &Question, order: &[usize]
     let mut tokens = engine.tok.chat(&msgs)?;
     tokens.extend_from_slice(think);
     ensure!(tokens.len() < engine.model.n_ctx, "prompt is {} tokens but the context holds {} (raise --ctx)", tokens.len(), engine.model.n_ctx);
-    let shared = engine.model.history.iter().zip(&tokens).take_while(|(a, b)| a == b).count().min(tokens.len() - 1);
-    let cached = engine.model.truncate(shared);
-    let logits = engine.model.eval(&tokens[cached..])?;
-    Ok(code_ids[..order.len()].iter().map(|&t| logits[t as usize] as f64).collect())
+    Ok(tokens)
+}
+
+/// A stem and its branches, each branch with the index of its prompt.
+type Group<'a> = (&'a [u32], Vec<(&'a [u32], usize)>);
+
+/// Logits of the first `ks[i]` option codes after each prompt. The prompts'
+/// common prefix is evaluated once (or restored from the cache). After it,
+/// consecutive prompts with the same `group` (one question's rotations) share
+/// a stem, evaluated once, and the rest of each is a branch; all of them are
+/// evaluated side by side in shared batches (`Model::eval_tree`).
+fn read_codes(engine: &mut Engine, prompts: &[Vec<u32>], ks: &[usize], group: &[usize], code_ids: &[u32]) -> Result<Vec<Vec<f64>>> {
+    let m = &mut engine.model;
+    if m.hp.ssm.is_some() {
+        // recurrent state cannot branch: one prompt at a time
+        return prompts
+            .iter()
+            .zip(ks)
+            .map(|(t, &k)| {
+                let cached = m.reuse(t, t.len() - 1)?;
+                let logits = m.eval(&t[cached..])?;
+                Ok(code_ids[..k].iter().map(|&c| logits[c as usize] as f64).collect())
+            })
+            .collect();
+    }
+    let rows = m.output_rows(code_ids)?;
+    let lcp = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let first = &prompts[0];
+    let prefix = prompts.iter().map(|t| lcp(t, first).min(t.len() - 1)).min().unwrap_or(0);
+    let cached = m.reuse(first, prefix)?;
+    if cached < prefix {
+        m.eval_hidden(&first[cached..prefix], &[])?;
+    }
+
+    // (stem, branches) per run of equal group ids; each branch keeps one token
+    let mut tree: Vec<Group> = Vec::new();
+    let mut i = 0;
+    while i < prompts.len() {
+        let j = i + group[i..].iter().take_while(|&&g| g == group[i]).count();
+        let head = &prompts[i][prefix..];
+        let stem = prompts[i..j].iter().map(|t| lcp(&t[prefix..], head).min(t.len() - prefix - 1)).min().unwrap_or(0);
+        tree.push((&head[..stem], (i..j).map(|p| (&prompts[p][prefix + stem..], p)).collect()));
+        i = j;
+    }
+
+    // passes: as much of the tree as fits in the context after the prefix
+    let room = m.n_ctx - prefix;
+    let mut out = vec![Vec::new(); prompts.len()];
+    let mut pass: Vec<(&[u32], Vec<&[u32]>)> = Vec::new();
+    let mut ids: Vec<usize> = Vec::new();
+    let mut used = 0;
+    let mut run = |pass: &mut Vec<(&[u32], Vec<&[u32]>)>, ids: &mut Vec<usize>| -> Result<()> {
+        m.truncate(prefix);
+        for (h, p) in m.eval_tree(pass)?.iter().zip(ids.iter()) {
+            out[*p] = rows[..ks[*p]].iter().map(|r| r.iter().zip(h).map(|(a, b)| *a as f64 * *b as f64).sum()).collect();
+        }
+        pass.clear();
+        ids.clear();
+        Ok(())
+    };
+    for (stem, branches) in &tree {
+        let mut open = false;
+        for &(b, p) in branches {
+            let need = b.len() + if open { 0 } else { stem.len() };
+            if used + need > room && !pass.is_empty() {
+                run(&mut pass, &mut ids)?;
+                used = 0;
+                open = false;
+            }
+            if !open {
+                pass.push((stem, Vec::new()));
+                used += stem.len();
+                open = true;
+            }
+            pass.last_mut().unwrap().1.push(b);
+            used += b.len();
+            ids.push(p);
+        }
+    }
+    if !pass.is_empty() {
+        run(&mut pass, &mut ids)?;
+    }
+    drop(run);
+    Ok(out)
+}
+
+/// Store key of the "N/A" baseline of one question in one rotation.
+fn baseline_key(model: &str, q: &Question, s: usize) -> String {
+    format!("{model}|{}|{}|{s}", fnv(&render_question(q, &(0..q.opts.len()).collect::<Vec<_>>())), PROMPT_VERSION)
 }
 
 fn code_tokens(engine: &Engine) -> Result<Vec<u32>> {
@@ -538,10 +623,56 @@ pub fn decide(engine: &mut Engine, model: &str, store: &Mutex<Store>, body: &Val
         vec![]
     };
 
+    // Every code read of the request up front: the rotations of each question
+    // over the evidence, and over "N/A" for baselines not cached yet, so each
+    // evidence's prompts share one prefix and their rest is batched.
+    let mut reads: HashMap<(usize, usize), Vec<f64>> = HashMap::new(); // (question, shift) -> raw
+    let mut baselines: HashMap<String, Vec<f64>> = HashMap::new(); // key -> canonical log-probs
+    let mut input_tokens = 0;
+    if kev.is_none() {
+        let calibrate = matches!(debias, Debias::Calibrate | Debias::Full);
+        let mut real = (Vec::new(), Vec::new(), Vec::new());
+        let mut na = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (qi, q) in questions.iter().enumerate() {
+            let k = q.opts.len();
+            for s in shifts(debias, k) {
+                let order: Vec<usize> = (0..k).map(|j| (j + s) % k).collect();
+                let t = code_prompt(engine, &evidence, q, &order, &think).map_err(internal)?;
+                input_tokens += t.len();
+                real.0.push(t);
+                real.1.push(k);
+                real.2.push((qi, s));
+                let key = baseline_key(model, q, s);
+                if calibrate && !baselines.contains_key(&key) && !store.lock().unwrap().baselines.contains_key(&key) {
+                    baselines.insert(key.clone(), vec![]);
+                    na.0.push(code_prompt(engine, "N/A", q, &order, &think).map_err(internal)?);
+                    na.1.push(k);
+                    na.2.push((key, s));
+                    na.3.push(qi);
+                }
+            }
+        }
+        // baselines first, so the cache ends on this request's evidence
+        if !na.0.is_empty() {
+            for (raw, ((key, s), &k)) in read_codes(engine, &na.0, &na.1, &na.3, &codes).map_err(internal)?.into_iter().zip(na.2.iter().zip(&na.1)) {
+                let lp = log_softmax(&raw);
+                let mut canon = vec![0.0; k];
+                for (j, &l) in lp.iter().enumerate() {
+                    canon[(j + s) % k] = l;
+                }
+                baselines.insert(key.clone(), canon.clone());
+                store.lock().unwrap().baselines.insert(key.clone(), canon);
+            }
+        }
+        let group: Vec<usize> = real.2.iter().map(|x| x.0).collect();
+        for (raw, at) in read_codes(engine, &real.0, &real.1, &group, &codes).map_err(internal)?.into_iter().zip(real.2) {
+            reads.insert(at, raw);
+        }
+    }
+
     let request_id = store.lock().unwrap().id("req");
     let mut answers = Map::new();
-    let mut input_tokens = 0;
-    for q in &questions {
+    for (qi, q) in questions.iter().enumerate() {
         let k = q.opts.len();
         let z: Vec<f64> = if let Some(kev) = &kev {
             // trained decision model: its own readout, no debiasing
@@ -572,29 +703,16 @@ pub fn decide(engine: &mut Engine, model: &str, store: &Mutex<Store>, body: &Val
             let mut base = vec![0.0; k];
             let calibrate = matches!(debias, Debias::Calibrate | Debias::Full);
             for &s in &shifts {
-                // display position j shows canonical option order[j]
-                let order: Vec<usize> = (0..k).map(|j| (j + s) % k).collect();
-                let raw = read_codes(engine, &evidence, q, &order, &codes, &think).map_err(internal)?;
-                input_tokens += engine.model.n_past();
-                let lp = log_softmax(&raw);
-                for (j, &o) in order.iter().enumerate() {
-                    avg[o] += lp[j] / shifts.len() as f64;
+                // display position j shows canonical option (j + s) % k
+                let lp = log_softmax(&reads[&(qi, s)]);
+                for (j, &l) in lp.iter().enumerate() {
+                    avg[(j + s) % k] += l / shifts.len() as f64;
                 }
                 if calibrate {
-                    let key = format!("{model}|{}|{}|{s}", fnv(&render_question(q, &(0..k).collect::<Vec<_>>())), PROMPT_VERSION);
-                    let cached = store.lock().unwrap().baselines.get(&key).cloned();
-                    let blp = match cached {
-                        Some(b) => b,
-                        None => {
-                            let raw = read_codes(engine, "N/A", q, &order, &codes, &think).map_err(internal)?;
-                            let lp = log_softmax(&raw);
-                            let mut canon = vec![0.0; k];
-                            for (j, &o) in order.iter().enumerate() {
-                                canon[o] = lp[j];
-                            }
-                            store.lock().unwrap().baselines.insert(key, canon.clone());
-                            canon
-                        }
+                    let key = baseline_key(model, q, s);
+                    let blp = match baselines.get(&key) {
+                        Some(b) => b.clone(),
+                        None => store.lock().unwrap().baselines.get(&key).cloned().unwrap_or_else(|| vec![0.0; k]),
                     };
                     for o in 0..k {
                         base[o] += blp[o] / shifts.len() as f64;

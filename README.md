@@ -30,6 +30,8 @@ A model argument is a GGUF path or part of a file name in `$VULCAN_MODELS`
 | `tokenize <model> <text>` | token ids |
 
 `-c` sets the context length (default 2048). `--vram-limit` caps VRAM use.
+`--prefix-cache` sets the system RAM (MiB, default 512, 0 = off) for saved
+KV-cache prefixes (see Design).
 
 When a model does not fit in VRAM (Llama 3.1 8B, DeepSeek-R1 7B), the FFN
 weights of the last layers go to system RAM and the CPU computes them during
@@ -43,7 +45,9 @@ Typed answers, not text: Jev / System One's wire format (`noul`, `choice`,
 `score` questions over a `state`), plus cev's additions. The model never
 generates; each question is a chat prompt listing its options under one-token
 codes (A, B, ...) and the answer is the next-token logits over those codes. The
-state is the shared prompt prefix, so the KV cache serves it to every question.
+state is the shared prompt prefix, evaluated once; after it, every question and
+option rotation of a request is evaluated in one pass as a tree of branches
+(see Design).
 
 ```bash
 curl -s localhost:11434/v1/systemone -d '{
@@ -98,10 +102,13 @@ is memory-bound: vulcan's matmul reaches about 165 GB/s of the card's 182.
 Other numbers, no llama.cpp comparison (it cannot load these):
 
 - Qwen3.5 kev 0.8B (Q8_0): 1021 tok/s prompt, 106 tok/s generation.
-- `POST /v1/systemone`, three questions about one ticket on Llama-3.2-3B:
-  0.56 s with `"debias": "none"` and 1.2 s with the default `full`
-  (about 4 option rotations per question). Each rotation is its own forward
-  pass over a short suffix, so this is prefill-bound and not yet optimised.
+- `POST /v1/systemone`, three questions (3, 2 and 3 options) about one
+  ticket on Llama-3.2-3B, `"debias": "full"` (8 option rotations): 0.97 s once
+  the "N/A" baselines are cached (1.25 s before batching), 2.2 s on the first
+  call that computes them (4.0 s before). Answers match the unbatched path to
+  1e-5. It is prefill-bound: the gain is from evaluating fewer, unpadded tokens.
+- Prefix cache: a 1048-token chat prompt that comes back after a different one
+  costs 0.8 s instead of 4.3 s (1047 tokens restored from system RAM).
 
 ## Supported
 
@@ -128,6 +135,19 @@ Anything else is rejected at load time with the reason.
   token) serving every query head of its GQA group, so each cached row is read
   once per group. Long contexts are split across waves and merged by
   `flash_combine.comp`.
+- **Branches.** Continuations of one prefix are packed one after another in
+  the KV cache and evaluated in shared batches; each token carries two
+  (start, length) gaps of cache positions that flash attention skips and RoPE
+  does not count, so it sees only the prefix, its stem and itself. Decisions
+  use it as a tree: evidence, then each question's stem, then its option
+  rotations (`Model::eval_tree`). Only the option codes' output rows are
+  needed, so their logits are dot products on the CPU.
+- **Prefix cache.** When a request is about to drop 128 or more cached tokens,
+  the KV cache for them is first copied to system RAM; a later prompt that
+  shares at least 16 more tokens with a saved prefix than with the live cache
+  gets it copied back over PCIe (tens of ms per 1000 tokens) instead of
+  prefilling it. Least recently used snapshots go first. Not for hybrid
+  (recurrent) models, whose state cannot be truncated.
 - **Fused residual + norm** (`shaders/addnorm.comp`): the sliced matmul's
   partial sums, the residual add and the next RMSNorm/LayerNorm in one
   dispatch, since each barrier-separated stage costs the GPU ~10 µs of idle.
@@ -136,7 +156,7 @@ Anything else is rejected at load time with the reason.
 
 - No tool calls or JSON-schema output (llama-server without `--jinja` has neither).
 
-- One request at a time, one model resident at a time. Swapping costs the load
+- One request at a time (no batching across requests), one model resident at a time. Swapping costs the load
   time: 2–6 s from the page cache, disk speed otherwise (~20 s per 2 GB from
   the USB Seagate).
 - The server has no authentication. It rejects browser requests from non-local

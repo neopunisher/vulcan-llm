@@ -12,6 +12,14 @@
 // n_splits == 1: writes the normalised output to O[t][h][HD].
 // otherwise:     writes unnormalised partials to O[split][t][h][HD] and (max, sum)
 //                to ML[split][t][h][2] for flash_combine.comp.
+//
+// Branches: G[t] = (start1, len1, start2, len2) hides two ranges of cache
+// positions from token t. Continuations of one prefix (a tree: stems, then
+// branches of each stem) are packed one after another in the cache; each
+// token skips what is not on its own path. Logical position i (= its RoPE
+// position) is cache position i, plus len1 from start1 on, plus len2 from
+// start2 on (start2 counted in cache positions). Splits and the window run
+// over logical positions.
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint R = 1;    // query heads per kv head
 layout(constant_id = 1) const uint HD = 128; // head dimension (multiple of 8, <= 256)
@@ -23,6 +31,7 @@ layout(set = 0, binding = 1) readonly restrict buffer K { uvec4 k[]; };
 layout(set = 0, binding = 2) readonly restrict buffer V { uint v[]; };
 layout(set = 0, binding = 3) writeonly restrict buffer O { vec2 o_out[]; };
 layout(set = 0, binding = 4) writeonly restrict buffer ML { vec2 ml_out[]; };
+layout(set = 0, binding = 5) readonly restrict buffer G { uvec4 gap[]; };
 layout(push_constant) uniform P { uint n_head; uint pos0; uint n_ctx; uint n_splits; uint n_tok; uint window; float scale; };
 
 shared float p_sh[R][64];
@@ -33,8 +42,10 @@ void main() {
     uint t = gl_WorkGroupID.z;
     uint lane = gl_LocalInvocationID.x;
 
-    // visible positions of token t: [lo, n), causal and optionally windowed
-    uint n = pos0 + t + 1u;
+    // visible logical positions of token t: [lo, n), causal and optionally
+    // windowed, mapped to cache positions past the gaps
+    uvec4 g = gap[t];
+    uint n = pos0 + t + 1u - g.y - g.w;
     uint lo = n > window ? n - window : 0u;
     uint len = (n - lo + n_splits - 1u) / n_splits;
     uint start = min(lo + split * len, n);
@@ -55,6 +66,8 @@ void main() {
     for (uint p0 = start; p0 < end; p0 += 64u) {
         uint pos = p0 + lane;
         bool valid = pos < end;
+        pos += pos >= g.x ? g.y : 0u;
+        pos += pos >= g.z ? g.w : 0u;
         float acc[R];
         for (uint r = 0; r < R; r++) acc[r] = 0.0;
         if (valid) {
@@ -83,7 +96,10 @@ void main() {
         barrier();
         uint cnt = min(64u, end - p0);
         for (uint j = 0; j < cnt; j++) {
-            uint row = (vbase + p0 + j) * (HD / 2u);
+            uint cp = p0 + j;
+            cp += cp >= g.x ? g.y : 0u;
+            cp += cp >= g.z ? g.w : 0u;
+            uint row = (vbase + cp) * (HD / 2u);
             for (uint c = 0; c < PPL; c++) {
                 uint pair = lane + 64u * c;
                 if (pair < HD / 2u) {

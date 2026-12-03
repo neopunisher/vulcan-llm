@@ -468,6 +468,26 @@ impl<'a> Rec<'a> {
         );
     }
 
+    /// Several buffer copies under one pair of barriers: (src, dst, regions).
+    pub fn copy_many(&mut self, copies: &[(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)]) {
+        use vk::{AccessFlags as A, PipelineStageFlags as P};
+        let d = &self.gpu.device;
+        let barrier = |s, d_, sa, da| unsafe {
+            let mb = [vk::MemoryBarrier::default().src_access_mask(sa).dst_access_mask(da)];
+            d.cmd_pipeline_barrier(self.cb, s, d_, vk::DependencyFlags::empty(), &mb, &[], &[]);
+        };
+        barrier(P::COMPUTE_SHADER, P::TRANSFER, A::SHADER_WRITE, A::TRANSFER_READ | A::TRANSFER_WRITE);
+        for (src, dst, regions) in copies.iter().filter(|c| !c.2.is_empty()) {
+            unsafe { d.cmd_copy_buffer(self.cb, *src, *dst, regions) };
+        }
+        barrier(
+            P::TRANSFER,
+            P::COMPUTE_SHADER | P::TRANSFER | P::HOST,
+            A::TRANSFER_WRITE,
+            A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ | A::HOST_READ,
+        );
+    }
+
     /// Ends recording with a barrier that publishes shader writes to the host and
     /// to later submissions.
     pub fn end(self) -> Result<Option<Vec<&'static str>>> {

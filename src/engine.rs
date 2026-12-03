@@ -43,16 +43,8 @@ impl Engine {
             prompt.len(),
             self.model.n_ctx
         );
-        // Reuse the shared prefix of the cache; at least one token must be evaluated.
-        let shared = self
-            .model
-            .history
-            .iter()
-            .zip(prompt)
-            .take_while(|(a, b)| a == b)
-            .count()
-            .min(prompt.len() - 1);
-        let cached = self.model.truncate(shared);
+        // Reuse the longest cached prefix; at least one token must be evaluated.
+        let cached = self.model.reuse(prompt, prompt.len() - 1)?;
 
         let mut sampler = Sampler::new(req.params.clone());
         let t0 = Instant::now();

@@ -135,8 +135,7 @@ impl Kev {
         ensure!(tokens.last() == Some(&self.decide), "the record does not end in the decision token");
         rows.push(tokens.len() - 1);
         // a recurrent model restarts from zero unless the prompt extends the cache
-        let shared = engine.model.history.iter().zip(&tokens).take_while(|(a, b)| a == b).count().min(tokens.len() - 1);
-        let mut cached = engine.model.truncate(shared);
+        let mut cached = engine.model.reuse(&tokens, tokens.len() - 1)?;
         if rows.iter().any(|&r| r < cached) {
             // a marker inside the cached prefix has no hidden state to read back
             cached = engine.model.truncate(0);

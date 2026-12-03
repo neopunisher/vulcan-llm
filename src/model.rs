@@ -153,6 +153,9 @@ struct Scratch {
     /// host-written: token embeddings, then the RoPE tables
     embd_in: Buffer,
     rope_in: Buffer,
+    /// host-written: per token two (start, length) ranges of cache positions
+    /// flash attention skips (branches, see `eval_tree`)
+    gap: Buffer,
     rope: Buffer,
     readback: Buffer,
     /// FFN input read by the CPU, and its output written back
@@ -188,6 +191,7 @@ pub struct Model {
     fence: vk::Fence,
     /// tokens currently held in the KV cache
     pub history: Vec<u32>,
+    pub prefix_cache: PrefixCache,
     /// zeros the size of the biggest recurrent state, to clear it with a copy
     zeros: Buffer,
     pub vram_bytes: u64,
@@ -199,6 +203,43 @@ pub struct Model {
     /// Wall time split of eval(): [inputs, record, gpu wait, logits copy], plus
     /// GPU span (first to last command) from two timestamps per submission.
     pub timing: Timing,
+}
+
+/// A copy of the KV cache for one token prefix, in system RAM.
+struct Snapshot {
+    tokens: Vec<u32>,
+    buf: Buffer,
+    /// last use, for least-recently-used eviction
+    tick: u64,
+}
+
+/// Dropping at least this many cached tokens saves them first.
+const SNAPSHOT_MIN: usize = 128;
+/// A snapshot is restored only if it covers this many more tokens than the live cache.
+const RESTORE_GAIN: usize = 16;
+const MAX_SNAPSHOTS: usize = 32;
+
+/// Saved KV prefixes: a request that shares a long prefix with an earlier one,
+/// but not with the one just before it, restores it instead of prefilling.
+#[derive(Default)]
+pub struct PrefixCache {
+    snaps: Vec<Snapshot>,
+    /// system RAM the snapshots may hold; 0 turns the cache off
+    pub budget: u64,
+    tick: u64,
+    pub restores: usize,
+    pub restored_tokens: usize,
+    pub saves: usize,
+}
+
+impl PrefixCache {
+    fn bytes(&self) -> u64 {
+        self.snaps.iter().map(|s| s.buf.size).sum()
+    }
+}
+
+fn common(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 #[derive(Default)]
@@ -475,7 +516,7 @@ impl Model {
             addnorm: gpu.kernel("add_norm", spv!("addnorm"), 5, &[])?,
             elt: gpu.kernel("elementwise", spv!("elt"), 3, &[])?,
             store: gpu.kernel("rope_kv_store", spv!("store"), 3, &[])?,
-            flash: gpu.kernel("flash_attn", spv!("flash"), 5, &spec_a)?,
+            flash: gpu.kernel("flash_attn", spv!("flash"), 6, &spec_a)?,
             flash_combine: gpu.kernel("flash_combine", spv!("flash_combine"), 3, &[hd as u32])?,
             conv: optional(hp.ssm.is_some(), "conv", spv!("conv"), 3, &[hp.ssm.map_or(4, |m| m.conv_k as u32)])?,
             delta: optional(hp.ssm.is_some(), "delta_rule", spv!("delta"), 9, &[])?,
@@ -544,6 +585,7 @@ impl Model {
             logits: f(&mut ld, hp.n_vocab)?,
             embd_in: gpu.alloc((nb * e * 4) as u64, Mem::Host)?,
             rope_in: gpu.alloc((rope_floats * 4) as u64, Mem::Host)?,
+            gap: gpu.alloc((nb * 16) as u64, Mem::Host)?,
             rope: f(&mut ld, rope_floats)?,
             readback: gpu.alloc(hp.n_vocab as u64 * 4, Mem::Readback)?,
             cpu_x: gpu.alloc((e * 4) as u64, Mem::Readback)?,
@@ -741,6 +783,7 @@ impl Model {
             cb,
             fence,
             history: Vec::new(),
+            prefix_cache: PrefixCache::default(),
             zeros,
             vram_bytes,
             host_bytes,
@@ -768,6 +811,119 @@ impl Model {
         }
         self.history.truncate(n);
         n
+    }
+
+    /// Point the cache at the longest stored prefix of `tokens`, at most
+    /// `limit` tokens long: the live cache, or a saved snapshot when that
+    /// reaches further. A long live prefix about to be dropped is saved first.
+    /// Returns how many tokens are cached.
+    pub fn reuse(&mut self, tokens: &[u32], limit: usize) -> Result<usize> {
+        let live = common(&self.history, tokens).min(limit);
+        if self.hp.ssm.is_some() || self.prefix_cache.budget == 0 {
+            return Ok(self.truncate(live));
+        }
+        if self.history.len() - live >= SNAPSHOT_MIN {
+            self.save_snapshot()?;
+        }
+        let best = self.prefix_cache.snaps.iter().enumerate().map(|(i, s)| (i, common(&s.tokens, tokens).min(limit))).max_by_key(|x| x.1);
+        if let Some((i, n)) = best.filter(|b| b.1 >= live + RESTORE_GAIN) {
+            self.restore_snapshot(i, n)?;
+            return Ok(n);
+        }
+        Ok(self.truncate(live))
+    }
+
+    /// (cache buffer, offset in the cache, length) of each KV range holding
+    /// the first `n` positions; the snapshot stores them back to back.
+    fn kv_ranges(&self, n: usize) -> Vec<(vk::Buffer, u64, u64)> {
+        let (nkv, hd, ctx) = (self.hp.n_kv as u64, self.hp.head_dim as u64, self.n_ctx as u64);
+        let tile = hd * 64 * 2; // K: [head][pos/64][hd/8][64][8 halves]
+        let k_len = n.div_ceil(64) as u64 * tile;
+        let v_len = n as u64 * hd * 2; // V: [head][pos][hd halves]
+        let mut out = Vec::new();
+        for l in &self.layers {
+            if let Mixer::Attn(a) = &l.mixer {
+                for h in 0..nkv {
+                    out.push((a.kc.buf, h * (ctx / 64) * tile, k_len));
+                    out.push((a.vc.buf, h * ctx * hd * 2, v_len));
+                }
+            }
+        }
+        out
+    }
+
+    /// Copy the live cache to a new snapshot, evicting the least recently used
+    /// ones to stay in budget. Snapshots it extends are dropped.
+    fn save_snapshot(&mut self) -> Result<()> {
+        let ranges = self.kv_ranges(self.history.len());
+        let pc = &mut self.prefix_cache;
+        pc.tick += 1;
+        if let Some(s) = pc.snaps.iter_mut().find(|s| s.tokens.starts_with(&self.history)) {
+            s.tick = pc.tick; // already saved
+            return Ok(());
+        }
+        let size: u64 = ranges.iter().map(|r| r.2).sum();
+        if size > pc.budget {
+            return Ok(());
+        }
+        let history = &self.history;
+        let (stale, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut pc.snaps).into_iter().partition(|s| history.starts_with(&s.tokens));
+        pc.snaps = keep;
+        for s in stale {
+            self.gpu.free(s.buf);
+        }
+        while !pc.snaps.is_empty() && (pc.bytes() + size > pc.budget || pc.snaps.len() >= MAX_SNAPSHOTS) {
+            let i = pc.snaps.iter().enumerate().min_by_key(|(_, s)| s.tick).map(|x| x.0).unwrap();
+            self.gpu.free(pc.snaps.swap_remove(i).buf);
+        }
+        let buf = self.gpu.alloc(size, Mem::Host)?;
+        let mut regions: Vec<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+        let mut at = 0;
+        for (src, off, len) in ranges {
+            match regions.last_mut() {
+                Some(r) if r.0 == src => {}
+                _ => regions.push((src, buf.buf, Vec::new())),
+            }
+            regions.last_mut().unwrap().2.push(vk::BufferCopy { src_offset: off, dst_offset: at, size: len });
+            at += len;
+        }
+        let mut r = Rec::begin(&self.gpu, self.cb, None)?;
+        r.copy_many(&regions);
+        r.end()?;
+        self.gpu.submit(self.cb, self.fence)?;
+        self.gpu.wait(self.fence)?;
+        pc.snaps.push(Snapshot { tokens: self.history.clone(), buf, tick: pc.tick });
+        pc.saves += 1;
+        Ok(())
+    }
+
+    /// Load the first `n` tokens of snapshot `i` into the live cache.
+    fn restore_snapshot(&mut self, i: usize, n: usize) -> Result<()> {
+        let snap_len = self.prefix_cache.snaps[i].tokens.len();
+        let src = self.prefix_cache.snaps[i].buf.buf;
+        let mut regions: Vec<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+        let mut at = 0;
+        for ((dst, off, len), (_, _, part)) in self.kv_ranges(snap_len).into_iter().zip(self.kv_ranges(n)) {
+            match regions.last_mut() {
+                Some(r) if r.1 == dst => {}
+                _ => regions.push((src, dst, Vec::new())),
+            }
+            regions.last_mut().unwrap().2.push(vk::BufferCopy { src_offset: at, dst_offset: off, size: part });
+            at += len;
+        }
+        let mut r = Rec::begin(&self.gpu, self.cb, None)?;
+        r.copy_many(&regions);
+        r.end()?;
+        self.gpu.submit(self.cb, self.fence)?;
+        self.gpu.wait(self.fence)?;
+        let pc = &mut self.prefix_cache;
+        pc.tick += 1;
+        let s = &mut pc.snaps[i];
+        s.tick = pc.tick;
+        self.history = s.tokens[..n].to_vec();
+        pc.restores += 1;
+        pc.restored_tokens += n;
+        Ok(())
     }
 
     /// Zero every delta layer's conv tail and state.
@@ -820,7 +976,7 @@ impl Model {
         }
         let n_chunks = tokens.chunks(N_BATCH).len();
         for (i, chunk) in tokens.chunks(N_BATCH).enumerate() {
-            self.eval_chunk(chunk, i + 1 == n_chunks, &[])?;
+            self.eval_chunk(chunk, i + 1 == n_chunks, &[], &[])?;
         }
         let t = std::time::Instant::now();
         let ptr = self.s.readback.ptr as *const f32;
@@ -844,7 +1000,7 @@ impl Model {
         for chunk in tokens.chunks(N_BATCH) {
             let here: Vec<(usize, usize)> = rows.iter().enumerate().filter(|(_, r)| **r >= base && **r < base + chunk.len()).map(|(i, r)| (i, r - base)).collect();
             let local: Vec<usize> = here.iter().map(|x| x.1).collect();
-            self.eval_chunk(chunk, false, &local)?;
+            self.eval_chunk(chunk, false, &local, &[])?;
             for (k, (i, _)) in here.iter().enumerate() {
                 out[*i] = unsafe { std::slice::from_raw_parts((self.s.hidden_rb.ptr as *const f32).add(k * e), e) }.to_vec();
             }
@@ -853,7 +1009,80 @@ impl Model {
         Ok(out)
     }
 
-    fn write_inputs(&self, tokens: &[u32]) -> Result<()> {
+    /// Evaluate a tree of continuations of the cached context in one pass and
+    /// return the output-normed hidden state after the last token of each
+    /// branch. Each group is a stem followed by branches; every branch is
+    /// computed as if only the context, its stem and itself were in the cache.
+    /// Stems and branches are packed one after another in the KV cache, and
+    /// attention skips (with up to two gaps per token) the ones a token must
+    /// not see, so all their tokens share weight reads and the stems are
+    /// evaluated once. Afterwards the cache holds the context plus the first
+    /// group's stem and first branch.
+    pub fn eval_tree(&mut self, groups: &[(&[u32], Vec<&[u32]>)]) -> Result<Vec<Vec<f32>>> {
+        ensure!(self.hp.ssm.is_none(), "a recurrent model cannot evaluate branches side by side");
+        ensure!(groups.iter().all(|g| !g.1.is_empty() && g.1.iter().all(|b| !b.is_empty())), "empty branch");
+        let base = self.n_past();
+        let total: usize = groups.iter().map(|(s, bs)| s.len() + bs.iter().map(|b| b.len()).sum::<usize>()).sum();
+        if base + total > self.n_ctx {
+            bail!("context full: {base} + {total} branch tokens > {} (raise --ctx)", self.n_ctx);
+        }
+        let b0 = base as u32;
+        let mut tokens: Vec<u32> = Vec::with_capacity(total);
+        let mut gaps = Vec::with_capacity(total);
+        let mut rows = Vec::new();
+        for (stem, branches) in groups {
+            // a stem skips the groups before it
+            let stem_at = tokens.len() as u32;
+            gaps.extend(std::iter::repeat_n([b0, stem_at, 0, 0], stem.len()));
+            tokens.extend_from_slice(stem);
+            let stem_end = tokens.len() as u32;
+            for b in branches {
+                // a branch also skips the earlier branches of its group
+                let skip = tokens.len() as u32 - stem_end;
+                gaps.extend(std::iter::repeat_n([b0, stem_at, b0 + stem_end, skip], b.len()));
+                tokens.extend_from_slice(b);
+                rows.push(tokens.len() - 1);
+            }
+        }
+        let e = self.hp.n_embd;
+        let mut out = vec![Vec::new(); rows.len()];
+        for (c, (chunk, g)) in tokens.chunks(N_BATCH).zip(gaps.chunks(N_BATCH)).enumerate() {
+            let at = c * N_BATCH;
+            let here: Vec<(usize, usize)> = rows.iter().enumerate().filter(|(_, r)| (at..at + chunk.len()).contains(*r)).map(|(i, r)| (i, r - at)).collect();
+            let local: Vec<usize> = here.iter().map(|x| x.1).collect();
+            self.eval_chunk(chunk, false, &local, g)?;
+            for (k, (i, _)) in here.iter().enumerate() {
+                out[*i] = unsafe { std::slice::from_raw_parts((self.s.hidden_rb.ptr as *const f32).add(k * e), e) }.to_vec();
+            }
+        }
+        // only the first group's stem and first branch follow the context contiguously
+        self.history.truncate(base + groups[0].0.len() + groups[0].1[0].len());
+        Ok(out)
+    }
+
+    /// Rows `ids` of the output projection, dequantized, with the logit scale
+    /// folded in: `logit[id] = row · hidden` for a hidden state from
+    /// `eval_hidden` or `eval_branches`.
+    pub fn output_rows(&self, ids: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let t = self.gguf.tensor("output.weight").or_else(|| self.gguf.tensor("token_embd.weight")).context("no output projection")?;
+        let data = self.gguf.data(t);
+        let row_bytes = data.len() / self.hp.n_vocab;
+        let scale = 1.0 / self.hp.logit_scale;
+        ids.iter()
+            .map(|&id| {
+                let id = id as usize;
+                ensure!(id < self.hp.n_vocab, "token id {id} out of range");
+                let mut row = vec![0.0f32; self.hp.n_embd];
+                repack::dequantize_row(t.ty, &data[id * row_bytes..(id + 1) * row_bytes], &mut row)?;
+                row.iter_mut().for_each(|v| *v *= scale);
+                Ok(row)
+            })
+            .collect()
+    }
+
+    /// `gaps`: per token two (start, length) ranges of cache positions that
+    /// attention skips, the second's start counted after the first; empty for none.
+    fn write_inputs(&self, tokens: &[u32], gaps: &[[u32; 4]]) -> Result<()> {
         let e = self.hp.n_embd;
         let (ty, data) = (self.embd.0, &self.embd.1);
         let row_bytes = data.len() / self.hp.n_vocab;
@@ -867,12 +1096,17 @@ impl Model {
             row.iter_mut().for_each(|v| *v *= self.hp.embd_scale);
             embd[i * e..(i + 1) * e].copy_from_slice(&row);
         }
+        let gap = unsafe { std::slice::from_raw_parts_mut(self.s.gap.ptr as *mut [u32; 4], N_BATCH) };
+        for (i, g) in gap.iter_mut().enumerate() {
+            *g = gaps.get(i).copied().unwrap_or([0; 4]);
+        }
         let half = self.hp.rope_dim / 2;
         let table = N_BATCH * half * 2;
         let out = unsafe { std::slice::from_raw_parts_mut(self.s.rope_in.ptr as *mut f32, self.hp.ropes.len() * table) };
         for (r, rope) in self.hp.ropes.iter().enumerate() {
             for i in 0..tokens.len() {
-                let pos = (self.n_past() + i) as f64;
+                // a branch token's position counts only the prefix and its own branch
+                let pos = (self.n_past() + i - gaps.get(i).map_or(0, |g| (g[1] + g[3]) as usize)) as f64;
                 for (p, &f) in rope.freq.iter().enumerate() {
                     let (sin, cos) = (pos * f as f64).sin_cos();
                     out[r * table + (i * half + p) * 2] = cos as f32 * rope.scale;
@@ -1066,9 +1300,9 @@ impl Model {
     }
 
     /// `rows`: chunk positions whose output-normed hidden state is copied to `hidden_rb`.
-    fn eval_chunk(&mut self, tokens: &[u32], want_logits: bool, rows: &[usize]) -> Result<()> {
+    fn eval_chunk(&mut self, tokens: &[u32], want_logits: bool, rows: &[usize], gaps: &[[u32; 4]]) -> Result<()> {
         let t_in = std::time::Instant::now();
-        self.write_inputs(tokens)?;
+        self.write_inputs(tokens, gaps)?;
         self.timing.inputs += t_in.elapsed();
         let t_rec = std::time::Instant::now();
         let (wait0, cpu0) = (self.timing.wait, self.timing.cpu_ffn);
@@ -1138,7 +1372,7 @@ impl Model {
                 let dst = if att_slices == 1 { &s.ao } else { &s.part };
                 r.dispatch(
                     &self.k.flash,
-                    &[s.q.all(), aw.kc.all(), aw.vc.all(), dst.all(), s.attn_ml.all()],
+                    &[s.q.all(), aw.kc.all(), aw.vc.all(), dst.all(), s.attn_ml.all(), s.gap.all()],
                     &[nh as u32, pos0 as u32, cap, att_slices as u32, n as u32, window_u, hp.attn_scale.to_bits()],
                     [att_slices as u32, nkv as u32, n as u32],
                 );

@@ -45,6 +45,9 @@ struct ModelArgs {
     /// Don't run any of the model on the CPU, even when it does not fit in VRAM
     #[arg(long)]
     gpu_only: bool,
+    /// System RAM (MiB) for saved KV-cache prefixes that later prompts can restore; 0 = off
+    #[arg(long, default_value_t = 512)]
+    prefix_cache: u64,
 }
 
 #[derive(Args)]
@@ -165,7 +168,8 @@ fn load(a: &ModelArgs) -> Result<Engine> {
     let t0 = Instant::now();
     let g = gguf::Gguf::open(&path)?;
     let tok = Tokenizer::from_gguf(&g)?;
-    let model = model::Model::load(g, name, &model::LoadOptions { n_ctx: a.ctx, vram_limit_mib: a.vram_limit, gpu_only: a.gpu_only })?;
+    let mut model = model::Model::load(g, name, &model::LoadOptions { n_ctx: a.ctx, vram_limit_mib: a.vram_limit, gpu_only: a.gpu_only })?;
+    model.prefix_cache.budget = a.prefix_cache << 20;
     eprintln!(
         "{} on {} ({} CUs): {} layers, ctx {}, {} MiB VRAM + {} MiB system RAM{}, loaded in {:.1}s",
         model.name,
@@ -315,9 +319,9 @@ fn main() -> Result<()> {
         Cmd::Run { m, prompt, raw, n, s } => run(load(&m)?, prompt, raw, n, s.params()),
         Cmd::Serve { m, addr, alias } => {
             let default = resolve(&m.model)?;
-            let opts = (m.ctx, m.vram_limit, m.gpu_only);
+            let opts = (m.ctx, m.vram_limit, m.gpu_only, m.prefix_cache);
             let loader = move |p: &std::path::Path| {
-                let a = ModelArgs { model: p.to_string_lossy().into_owned(), ctx: opts.0, vram_limit: opts.1, gpu_only: opts.2 };
+                let a = ModelArgs { model: p.to_string_lossy().into_owned(), ctx: opts.0, vram_limit: opts.1, gpu_only: opts.2, prefix_cache: opts.3 };
                 load(&a)
             };
             server::serve(default, alias, &addr, Box::new(loader))
