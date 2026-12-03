@@ -37,6 +37,17 @@ generation (AVX2, all cores, `src/cpu.rs`); DDR4 gives the CPU ~30 GB/s where
 the GPU gets ~10 GB/s over PCIe. Prompt batches still run those layers on the
 GPU, reading the same copy. `--gpu-only` turns this off.
 
+## Status (`/.well-known/llm-upstream-status`)
+
+Requests that need the model queue first come, first served. `GET
+/.well-known/llm-upstream-status` reports, without waiting on a running
+generation, the running and waiting requests (id, kind, endpoint, model,
+state), the resident model, the one loading, the models on disk, and the
+model loads the queue will cause in order, each with the last measured load
+time of that model. No prompts or outputs appear in it. The format is
+`llm-upstream-status/1` from opensourcellmrouter's `docs/upstream-status.md`;
+the router finds the endpoint by itself and shows it on its dashboard.
+
 ## Decisions (`/v1/systemone`)
 
 Typed answers, not text: Jev / System One's wire format (`noul`, `choice`,
@@ -136,7 +147,7 @@ Anything else is rejected at load time with the reason.
 
 - No tool calls or JSON-schema output (llama-server without `--jinja` has neither).
 
-- One request at a time, one model resident at a time. Swapping costs the load
+- One request at a time (first come, first served), one model resident at a time. Swapping costs the load
   time: 2–6 s from the page cache, disk speed otherwise (~20 s per 2 GB from
   the USB Seagate).
 - The server has no authentication. It rejects browser requests from non-local

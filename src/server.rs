@@ -5,7 +5,12 @@
 //! Every GGUF in the models folder is listed and can be asked for by name; one
 //! is resident at a time (4 GB of VRAM), so asking for another unloads the
 //! current one and loads it, like Ollama. One generation at a time; other
-//! requests wait their turn.
+//! requests wait their turn, first come first served.
+//!
+//! `GET /.well-known/llm-upstream-status` reports the queue, the resident
+//! model and the model loads the queue will cause, in the
+//! `llm-upstream-status/1` format (opensourcellmrouter's
+//! `docs/upstream-status.md`), so a router can show them.
 
 use crate::engine::{Engine, Request, Stats};
 use crate::sampler::Params;
@@ -15,7 +20,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server};
 
@@ -153,7 +159,86 @@ struct State {
     info: Option<Info>,
 }
 
+/// One request that needs the engine.
+struct Job {
+    id: String,
+    kind: &'static str,
+    endpoint: String,
+    /// None = whatever model is resident when it runs
+    want: Option<PathBuf>,
+    state: &'static str,
+    queued_ms: u64,
+    started_ms: Option<u64>,
+}
+
+struct Resident {
+    path: PathBuf,
+    name: String,
+    size: u64,
+    vram: u64,
+    loaded_ms: u64,
+}
+
+#[derive(Default)]
+struct QueueState {
+    seq: u64,
+    waiting: VecDeque<Job>,
+    running: Option<Job>,
+    resident: Option<Resident>,
+    /// (model name, since)
+    loading: Option<(String, u64)>,
+    /// last load time per model name, ms
+    load_ms: HashMap<String, u64>,
+}
+
+/// First come, first served access to the engine. It has its own lock, so
+/// the status endpoint never waits on a running generation.
+#[derive(Default)]
+struct Queue {
+    q: Mutex<QueueState>,
+    cv: Condvar,
+}
+
+impl Queue {
+    fn lock(&self) -> MutexGuard<'_, QueueState> {
+        self.q.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Wait until every job queued before this one has finished.
+    fn enter(&self, kind: &'static str, endpoint: &str, want: Option<PathBuf>) -> Turn<'_> {
+        let mut q = self.lock();
+        q.seq += 1;
+        let id = format!("q{}", q.seq);
+        q.waiting.push_back(Job { id: id.clone(), kind, endpoint: endpoint.into(), want, state: "waiting", queued_ms: unix_ms(), started_ms: None });
+        while q.running.is_some() || q.waiting.front().is_some_and(|j| j.id != id) {
+            q = self.cv.wait(q).unwrap_or_else(|p| p.into_inner());
+        }
+        let mut job = q.waiting.pop_front().expect("own job");
+        job.state = "running";
+        job.started_ms = Some(unix_ms());
+        q.running = Some(job);
+        Turn { queue: self }
+    }
+}
+
+/// The running job's hold on the engine; dropping it (even in a panic) lets
+/// the next job in.
+struct Turn<'a> {
+    queue: &'a Queue,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut q = self.queue.lock();
+        q.running = None;
+        q.loading = None;
+        drop(q);
+        self.queue.cv.notify_all();
+    }
+}
+
 struct Shared {
+    queue: Queue,
     state: Mutex<State>,
     decisions: Mutex<crate::decide::Store>,
     catalog: Catalog,
@@ -175,9 +260,18 @@ fn info_of(engine: &Engine, name: String) -> Info {
 }
 
 impl Shared {
-    /// Lock the engine with `model` (None/empty = whatever is loaded) resident,
-    /// swapping models if needed. Err is (HTTP status, message).
-    fn engine(&self, model: Option<&str>) -> std::result::Result<MutexGuard<'_, State>, (u16, String)> {
+    /// Wait for this request's turn, then lock the engine with `model`
+    /// (None/empty = whatever is loaded) resident, swapping models if needed.
+    /// Hold the Turn as long as the engine. Err is (HTTP status, message).
+    fn engine(&self, model: Option<&str>, kind: &'static str, endpoint: &str) -> std::result::Result<(Turn<'_>, MutexGuard<'_, State>), (u16, String)> {
+        let requested = match model.filter(|m| !m.is_empty()) {
+            None => None,
+            Some(m) => Some(self.catalog.resolve(m).ok_or_else(|| {
+                let names: Vec<_> = self.catalog.list().into_iter().map(|(n, ..)| n).collect();
+                (404, format!("model '{m}' not found; available: {}", names.join(", ")))
+            })?),
+        };
+        let turn = self.queue.enter(kind, endpoint, requested.clone());
         // A panic mid-generation leaves only cache state behind; reset it.
         let mut st = self.state.lock().unwrap_or_else(|p| {
             let mut g = p.into_inner();
@@ -186,26 +280,92 @@ impl Shared {
             }
             g
         });
-        let want = match model.filter(|m| !m.is_empty()) {
-            None => st.path.clone(),
-            Some(m) => self.catalog.resolve(m).ok_or_else(|| {
-                let names: Vec<_> = self.catalog.list().into_iter().map(|(n, ..)| n).collect();
-                (404, format!("model '{m}' not found; available: {}", names.join(", ")))
-            })?,
-        };
+        let want = requested.unwrap_or_else(|| st.path.clone());
         if st.engine.is_none() || st.path != want {
             // free the old model's VRAM before loading the next
             st.engine = None;
             st.info = None;
+            let name = self.catalog.name_of(&want);
+            {
+                let mut q = self.queue.lock();
+                q.resident = None;
+                q.loading = Some((name.clone(), unix_ms()));
+                if let Some(j) = q.running.as_mut() {
+                    j.state = "loading";
+                }
+            }
             let t = Instant::now();
             eprintln!("loading {}", want.display());
             let engine = (self.load)(&want).map_err(|e| (500, format!("loading {}: {e:#}", want.display())))?;
             eprintln!("loaded {} in {:.1}s", stem(&want), t.elapsed().as_secs_f32());
-            st.info = Some(info_of(&engine, self.catalog.name_of(&want)));
+            let info = info_of(&engine, name.clone());
+            {
+                let mut q = self.queue.lock();
+                q.load_ms.insert(name.clone(), t.elapsed().as_millis() as u64);
+                q.loading = None;
+                q.resident = Some(Resident { path: want.clone(), name, size: info.size, vram: info.vram, loaded_ms: unix_ms() });
+                if let Some(j) = q.running.as_mut() {
+                    j.state = "running";
+                }
+            }
+            st.info = Some(info);
             st.engine = Some(engine);
             st.path = want;
         }
-        Ok(st)
+        Ok((turn, st))
+    }
+
+    /// The `llm-upstream-status/1` document. Reads only the queue's lock.
+    fn status(&self) -> Value {
+        let available: Vec<Value> = self.catalog.list().into_iter().map(|(n, _, size)| json!({"name": n, "size_bytes": size})).collect();
+        let q = self.queue.lock();
+        let name = |j: &Job| match &j.want {
+            Some(p) => self.catalog.name_of(p),
+            None => q.resident.as_ref().map_or(String::new(), |r| r.name.clone()),
+        };
+        let job = |j: &Job| {
+            let mut v = json!({"id": j.id, "kind": j.kind, "endpoint": j.endpoint, "model": name(j), "state": j.state, "queued_ms": j.queued_ms});
+            if let Some(s) = j.started_ms {
+                v["started_ms"] = json!(s);
+            }
+            v
+        };
+        // walk the queue in service order; each change of model is a load
+        let mut schedule = Vec::new();
+        let mut current = q.resident.as_ref().map(|r| r.path.clone());
+        for (i, j) in q.running.iter().chain(&q.waiting).enumerate() {
+            let Some(p) = &j.want else { continue };
+            if current.as_ref() == Some(p) {
+                continue;
+            }
+            current = Some(p.clone());
+            if j.state == "loading" {
+                continue; // under way: `loading` reports it
+            }
+            let model = self.catalog.name_of(p);
+            let mut e = json!({"model": model, "for_request": j.id, "requests_before": i});
+            if let Some(ms) = q.load_ms.get(&model) {
+                e["load_ms"] = json!(ms);
+            }
+            schedule.push(e);
+        }
+        json!({
+            "spec": "llm-upstream-status/1",
+            "time_ms": unix_ms(),
+            "server": {"name": "vulcan", "version": env!("CARGO_PKG_VERSION")},
+            "queue": {
+                "concurrency": 1,
+                "running": q.running.iter().map(job).collect::<Vec<_>>(),
+                "waiting": q.waiting.iter().map(job).collect::<Vec<_>>(),
+            },
+            "models": {
+                "resident": q.resident.iter().map(|r| json!({"name": r.name, "size_bytes": r.size, "vram_bytes": r.vram, "loaded_ms": r.loaded_ms})).collect::<Vec<_>>(),
+                "loading": q.loading.as_ref().map(|(n, since)| json!({"name": n, "since_ms": since})),
+                "available": available,
+                "schedule": schedule,
+            },
+            "extensions": {},
+        })
     }
 }
 
@@ -225,12 +385,13 @@ pub fn serve(default: PathBuf, alias: Option<String>, addr: &str, load: Box<Load
         .map(PathBuf::from)
         .unwrap_or_else(|_| default.parent().map(Path::to_path_buf).unwrap_or_default());
     let shared = Arc::new(Shared {
+        queue: Queue::default(),
         state: Mutex::new(State { engine: None, path: default.clone(), info: None }),
         decisions: Mutex::new(crate::decide::Store::open(decision_log().as_deref())?),
         catalog: Catalog { dir, default, alias },
         load,
     });
-    drop(shared.engine(None).map_err(|(_, e)| anyhow!(e))?);
+    drop(shared.engine(None, "load", "startup").map_err(|(_, e)| anyhow!(e))?);
     let server = Server::http(addr).map_err(|e| anyhow!("listen on {addr}: {e}"))?;
     let names: Vec<_> = shared.catalog.list().into_iter().map(|(n, ..)| n).collect();
     eprintln!("vulcan on http://{addr}; models: {}", names.join(", "));
@@ -259,6 +420,7 @@ fn handle(mut req: tiny_http::Request, shared: &Shared) {
         (Method::Get | Method::Head, "/") => {
             let _ = req.respond(Response::from_string("vulcan is running"));
         }
+        (Method::Get, "/.well-known/llm-upstream-status") => reply(req, 200, shared.status()),
         (Method::Get, "/api/version") => reply(req, 200, json!({"version": env!("CARGO_PKG_VERSION")})),
         (Method::Get, "/api/tags") => reply(req, 200, json!({"models": tags()})),
         (Method::Get, "/api/ps") => {
@@ -286,8 +448,8 @@ fn handle(mut req: tiny_http::Request, shared: &Shared) {
                 return oai_error(req, 413, "unreadable or oversized body");
             }
             match serde_json::from_str::<OaiBody>(&text) {
-                Ok(b) => match shared.engine(b.model.as_deref()) {
-                    Ok(mut st) => {
+                Ok(b) => match shared.engine(b.model.as_deref(), "chat", &path) {
+                    Ok((_turn, mut st)) => {
                         let State { engine, info, .. } = &mut *st;
                         openai_chat(req, engine.as_mut().expect("loaded"), info.as_ref().expect("loaded"), b)
                     }
@@ -319,8 +481,9 @@ fn handle(mut req: tiny_http::Request, shared: &Shared) {
                 Ok(b) => b,
                 Err(e) => return reply(req, 400, json!({"error": format!("bad request: {e}")})),
             };
-            match shared.engine(body.model.as_deref()) {
-                Ok(mut st) => {
+            let kind = if path == "/api/chat" { "chat" } else { "completion" };
+            match shared.engine(body.model.as_deref(), kind, &path) {
+                Ok((_turn, mut st)) => {
                     let State { engine, info, .. } = &mut *st;
                     generate(req, engine.as_mut().expect("loaded"), info.as_ref().expect("loaded"), body, path == "/api/chat");
                 }
@@ -347,8 +510,8 @@ fn decision_post(mut req: tiny_http::Request, shared: &Shared, path: &str) {
     let out = if path == "/v1/feedback" {
         crate::decide::feedback(&shared.decisions, &body)
     } else {
-        match shared.engine(body.get("model").and_then(Value::as_str)) {
-            Ok(mut st) => {
+        match shared.engine(body.get("model").and_then(Value::as_str), "decision", path) {
+            Ok((_turn, mut st)) => {
                 let State { engine, info, .. } = &mut *st;
                 let (engine, name) = (engine.as_mut().expect("loaded"), info.as_ref().expect("loaded").name.clone());
                 if path == "/v1/examples" {
@@ -478,6 +641,10 @@ fn generate(req: tiny_http::Request, engine: &mut Engine, info: &Info, body: Bod
 }
 
 // ---- OpenAI-compatible chat (the subset llama-server answers without --jinja)
+
+fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
 
 fn unix_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
