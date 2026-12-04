@@ -4,15 +4,18 @@
 //!
 //! Every GGUF in the models folder is listed and can be asked for by name; one
 //! is resident at a time (4 GB of VRAM), so asking for another unloads the
-//! current one and loads it, like Ollama. One generation at a time; other
-//! requests wait their turn, first come first served.
+//! current one and loads it, like Ollama. Requests are served first come,
+//! first served. Generations on the resident model run side by side, up to the
+//! model's sequence slots, decoded as one batch (`Engine::serve_batch`, on its
+//! own thread); a decision request or a model swap waits for them to finish
+//! and runs alone.
 //!
 //! `GET /.well-known/llm-upstream-status` reports the queue, the resident
 //! model and the model loads the queue will cause, in the
 //! `llm-upstream-status/1` format (opensourcellmrouter's
 //! `docs/upstream-status.md`), so a router can show them.
 
-use crate::engine::{Engine, Request, Stats};
+use crate::engine::{Engine, Job as GenJob, Request, Stats};
 use crate::sampler::Params;
 use crate::tokenizer::Message;
 use anyhow::{anyhow, Result};
@@ -21,6 +24,7 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server};
@@ -62,8 +66,6 @@ struct Body {
 
 struct Info {
     name: String,
-    /// what /v1 clients call the model (llama-server's --alias)
-    alias: String,
     size: u64,
     vram: u64,
     details: Value,
@@ -169,6 +171,8 @@ struct Job {
     state: &'static str,
     queued_ms: u64,
     started_ms: Option<u64>,
+    /// a generation, which may run beside others on the same model
+    batch: bool,
 }
 
 struct Resident {
@@ -177,13 +181,15 @@ struct Resident {
     size: u64,
     vram: u64,
     loaded_ms: u64,
+    /// generations it can run at once
+    slots: usize,
 }
 
 #[derive(Default)]
 struct QueueState {
     seq: u64,
     waiting: VecDeque<Job>,
-    running: Option<Job>,
+    running: Vec<Job>,
     resident: Option<Resident>,
     /// (model name, since)
     loading: Option<(String, u64)>,
@@ -204,42 +210,94 @@ impl Queue {
         self.q.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Wait until every job queued before this one has finished.
-    fn enter(&self, kind: &'static str, endpoint: &str, want: Option<PathBuf>) -> Turn<'_> {
+    /// Wait until every job queued before this one has started, and the
+    /// running ones allow it: a generation joins other generations on the
+    /// resident model while it has free slots; anything else runs alone.
+    fn enter(&self, kind: &'static str, endpoint: &str, want: Option<PathBuf>, batch: bool) -> Turn<'_> {
         let mut q = self.lock();
         q.seq += 1;
         let id = format!("q{}", q.seq);
-        q.waiting.push_back(Job { id: id.clone(), kind, endpoint: endpoint.into(), want, state: "waiting", queued_ms: unix_ms(), started_ms: None });
-        while q.running.is_some() || q.waiting.front().is_some_and(|j| j.id != id) {
+        q.waiting.push_back(Job { id: id.clone(), kind, endpoint: endpoint.into(), want, state: "waiting", queued_ms: unix_ms(), started_ms: None, batch });
+        let may_start = |q: &QueueState| {
+            let Some(j) = q.waiting.front().filter(|j| j.id == id) else { return false };
+            q.running.is_empty()
+                || (j.batch
+                    && q.loading.is_none()
+                    && q.resident.as_ref().is_some_and(|r| {
+                        // every running job is a generation on the resident model (one
+                        // that is about to swap it runs alone)
+                        let on = |w: &Option<PathBuf>| w.as_ref().is_none_or(|w| *w == r.path);
+                        q.running.len() < r.slots && on(&j.want) && q.running.iter().all(|x| x.batch && on(&x.want))
+                    }))
+        };
+        while !may_start(&q) {
             q = self.cv.wait(q).unwrap_or_else(|p| p.into_inner());
         }
         let mut job = q.waiting.pop_front().expect("own job");
         job.state = "running";
         job.started_ms = Some(unix_ms());
-        q.running = Some(job);
-        Turn { queue: self }
+        q.running.push(job);
+        drop(q);
+        // the next in line may be able to join
+        self.cv.notify_all();
+        Turn { queue: self, id }
     }
 }
 
-/// The running job's hold on the engine; dropping it (even in a panic) lets
+/// A running job's hold on the engine; dropping it (even in a panic) lets
 /// the next job in.
 struct Turn<'a> {
     queue: &'a Queue,
+    id: String,
+}
+
+impl Turn<'_> {
+    fn set_state(&self, q: &mut QueueState, state: &'static str) {
+        if let Some(j) = q.running.iter_mut().find(|j| j.id == self.id) {
+            j.state = state;
+        }
+    }
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let mut q = self.queue.lock();
-        q.running = None;
-        q.loading = None;
+        if let Some(i) = q.running.iter().position(|j| j.id == self.id)
+            && q.running.remove(i).state == "loading"
+        {
+            q.loading = None;
+        }
         drop(q);
         self.queue.cv.notify_all();
     }
 }
 
+/// What a generation hands back to its request's thread.
+enum Ev {
+    /// the request was accepted and its prompt is being evaluated
+    Started,
+    Text(String),
+    Done(Stats),
+    Failed(String),
+    /// the request cannot be served (HTTP 400)
+    Rejected(String),
+}
+
+type Build = Box<dyn FnOnce(&Engine) -> std::result::Result<Request, String> + Send>;
+
+/// A generation for the batch thread: `build` makes the engine request (it
+/// needs the tokenizer); events go back through `tx`.
+struct Pending {
+    build: Build,
+    tx: Sender<Ev>,
+}
+
 struct Shared {
     queue: Queue,
     state: Mutex<State>,
+    /// generations admitted by the queue, for the batch thread
+    inbox: Mutex<Vec<Pending>>,
+    inbox_cv: Condvar,
     decisions: Mutex<crate::decide::Store>,
     catalog: Catalog,
     load: Box<Loader>,
@@ -249,8 +307,7 @@ fn info_of(engine: &Engine, name: String) -> Info {
     let m = &engine.model;
     let arch = m.gguf.s("general.architecture").unwrap_or("");
     Info {
-        name: name.clone(),
-        alias: name,
+        name,
         size: m.vram_bytes + m.host_bytes + m.cpu_bytes,
         vram: m.vram_bytes,
         details: json!({"format": "gguf", "family": arch, "families": [arch],
@@ -259,27 +316,76 @@ fn info_of(engine: &Engine, name: String) -> Info {
     }
 }
 
+/// Forget every sequence slot's cache (after a panic left it in doubt).
+fn reset_cache(e: &mut Engine) {
+    for s in 0..e.model.n_slots {
+        e.model.truncate_slot(s, 0);
+    }
+}
+
 impl Shared {
-    /// Wait for this request's turn, then lock the engine with `model`
-    /// (None/empty = whatever is loaded) resident, swapping models if needed.
-    /// Hold the Turn as long as the engine. Err is (HTTP status, message).
-    fn engine(&self, model: Option<&str>, kind: &'static str, endpoint: &str) -> std::result::Result<(Turn<'_>, MutexGuard<'_, State>), (u16, String)> {
-        let requested = match model.filter(|m| !m.is_empty()) {
+    fn resolve(&self, model: Option<&str>) -> std::result::Result<Option<PathBuf>, (u16, String)> {
+        Ok(match model.filter(|m| !m.is_empty()) {
             None => None,
             Some(m) => Some(self.catalog.resolve(m).ok_or_else(|| {
                 let names: Vec<_> = self.catalog.list().into_iter().map(|(n, ..)| n).collect();
                 (404, format!("model '{m}' not found; available: {}", names.join(", ")))
             })?),
-        };
-        let turn = self.queue.enter(kind, endpoint, requested.clone());
-        // A panic mid-generation leaves only cache state behind; reset it.
-        let mut st = self.state.lock().unwrap_or_else(|p| {
+        })
+    }
+
+    /// The engine, its state reset if a panic poisoned the lock.
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| {
             let mut g = p.into_inner();
             if let Some(e) = g.engine.as_mut() {
-                e.model.truncate(0);
+                reset_cache(e);
             }
             g
-        });
+        })
+    }
+
+    /// Wait for this request's turn, then lock the engine with `model`
+    /// (None/empty = whatever is loaded) resident, swapping models if needed.
+    /// Hold the Turn as long as the engine. Err is (HTTP status, message).
+    fn engine(&self, model: Option<&str>, kind: &'static str, endpoint: &str) -> std::result::Result<(Turn<'_>, MutexGuard<'_, State>), (u16, String)> {
+        let requested = self.resolve(model)?;
+        let turn = self.queue.enter(kind, endpoint, requested.clone(), false);
+        let st = self.load(&turn, requested)?;
+        Ok((turn, st))
+    }
+
+    /// Queue a generation on `model`: once the queue lets it in (loading the
+    /// model first if it runs alone), the batch thread runs it. Returns the
+    /// turn to hold until it ends, its events and the model's name.
+    fn generation(
+        &self,
+        model: Option<&str>,
+        kind: &'static str,
+        endpoint: &str,
+        build: Build,
+    ) -> std::result::Result<(Turn<'_>, Receiver<Ev>, String), (u16, String)> {
+        let requested = self.resolve(model)?;
+        let turn = self.queue.enter(kind, endpoint, requested.clone(), true);
+        // joining others means the model is resident; alone, it may need loading
+        let resident = |q: &QueueState| q.resident.as_ref().filter(|r| requested.as_ref().is_none_or(|w| *w == r.path)).map(|r| r.name.clone());
+        let known = resident(&self.queue.lock());
+        let name = match known {
+            Some(n) => n,
+            None => {
+                drop(self.load(&turn, requested.clone())?);
+                resident(&self.queue.lock()).ok_or((500, "model not loaded".to_string()))?
+            }
+        };
+        let (tx, rx) = channel();
+        self.inbox.lock().unwrap_or_else(|p| p.into_inner()).push(Pending { build, tx });
+        self.inbox_cv.notify_all();
+        Ok((turn, rx, name))
+    }
+
+    /// Lock the engine with `requested` (None = whatever is loaded) resident.
+    fn load(&self, turn: &Turn, requested: Option<PathBuf>) -> std::result::Result<MutexGuard<'_, State>, (u16, String)> {
+        let mut st = self.lock_state();
         let want = requested.unwrap_or_else(|| st.path.clone());
         if st.engine.is_none() || st.path != want {
             // free the old model's VRAM before loading the next
@@ -290,9 +396,7 @@ impl Shared {
                 let mut q = self.queue.lock();
                 q.resident = None;
                 q.loading = Some((name.clone(), unix_ms()));
-                if let Some(j) = q.running.as_mut() {
-                    j.state = "loading";
-                }
+                turn.set_state(&mut q, "loading");
             }
             let t = Instant::now();
             eprintln!("loading {}", want.display());
@@ -303,16 +407,65 @@ impl Shared {
                 let mut q = self.queue.lock();
                 q.load_ms.insert(name.clone(), t.elapsed().as_millis() as u64);
                 q.loading = None;
-                q.resident = Some(Resident { path: want.clone(), name, size: info.size, vram: info.vram, loaded_ms: unix_ms() });
-                if let Some(j) = q.running.as_mut() {
-                    j.state = "running";
-                }
+                let slots = engine.model.n_slots;
+                q.resident = Some(Resident { path: want.clone(), name, size: info.size, vram: info.vram, loaded_ms: unix_ms(), slots });
+                turn.set_state(&mut q, "running");
             }
             st.info = Some(info);
             st.engine = Some(engine);
             st.path = want;
         }
-        Ok((turn, st))
+        Ok(st)
+    }
+
+    /// The batch thread: runs admitted generations on the resident engine,
+    /// side by side, and holds the engine only while some are running.
+    fn batcher(&self) {
+        loop {
+            {
+                let mut inbox = self.inbox.lock().unwrap_or_else(|p| p.into_inner());
+                while inbox.is_empty() {
+                    inbox = self.inbox_cv.wait(inbox).unwrap_or_else(|p| p.into_inner());
+                }
+            }
+            let mut st = self.lock_state();
+            let Some(engine) = st.engine.as_mut() else {
+                for p in std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|p| p.into_inner())) {
+                    let _ = p.tx.send(Ev::Failed("no model is loaded".into()));
+                }
+                continue;
+            };
+            let mut poll = |e: &Engine, _idle: bool| -> Vec<GenJob> {
+                let new = std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|p| p.into_inner()));
+                new.into_iter()
+                    .filter_map(|p| match (p.build)(e) {
+                        Ok(req) => {
+                            let _ = p.tx.send(Ev::Started);
+                            let (tx, done) = (p.tx.clone(), p.tx);
+                            Some(GenJob {
+                                req,
+                                emit: Box::new(move |t| tx.send(Ev::Text(t.to_string())).is_ok()),
+                                done: Box::new(move |r| {
+                                    let _ = done.send(match r {
+                                        Ok(s) => Ev::Done(s),
+                                        Err(e) => Ev::Failed(format!("{e:#}")),
+                                    });
+                                }),
+                            })
+                        }
+                        Err(m) => {
+                            let _ = p.tx.send(Ev::Rejected(m));
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            // A panic drops the jobs (their threads see the channel close);
+            // the caches are reset, as for a poisoned lock.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.serve_batch(&mut poll))).is_err() {
+                reset_cache(engine);
+            }
+        }
     }
 
     /// The `llm-upstream-status/1` document. Reads only the queue's lock.
@@ -354,7 +507,7 @@ impl Shared {
             "time_ms": unix_ms(),
             "server": {"name": "vulcan", "version": env!("CARGO_PKG_VERSION")},
             "queue": {
-                "concurrency": 1,
+                "concurrency": q.resident.as_ref().map_or(1, |r| r.slots),
                 "running": q.running.iter().map(job).collect::<Vec<_>>(),
                 "waiting": q.waiting.iter().map(job).collect::<Vec<_>>(),
             },
@@ -387,11 +540,17 @@ pub fn serve(default: PathBuf, alias: Option<String>, addr: &str, load: Box<Load
     let shared = Arc::new(Shared {
         queue: Queue::default(),
         state: Mutex::new(State { engine: None, path: default.clone(), info: None }),
+        inbox: Mutex::new(Vec::new()),
+        inbox_cv: Condvar::new(),
         decisions: Mutex::new(crate::decide::Store::open(decision_log().as_deref())?),
         catalog: Catalog { dir, default, alias },
         load,
     });
     drop(shared.engine(None, "load", "startup").map_err(|(_, e)| anyhow!(e))?);
+    {
+        let shared = shared.clone();
+        std::thread::spawn(move || shared.batcher());
+    }
     let server = Server::http(addr).map_err(|e| anyhow!("listen on {addr}: {e}"))?;
     let names: Vec<_> = shared.catalog.list().into_iter().map(|(n, ..)| n).collect();
     eprintln!("vulcan on http://{addr}; models: {}", names.join(", "));
@@ -448,13 +607,7 @@ fn handle(mut req: tiny_http::Request, shared: &Shared) {
                 return oai_error(req, 413, "unreadable or oversized body");
             }
             match serde_json::from_str::<OaiBody>(&text) {
-                Ok(b) => match shared.engine(b.model.as_deref(), "chat", &path) {
-                    Ok((_turn, mut st)) => {
-                        let State { engine, info, .. } = &mut *st;
-                        openai_chat(req, engine.as_mut().expect("loaded"), info.as_ref().expect("loaded"), b)
-                    }
-                    Err((code, msg)) => oai_error(req, code, &msg),
-                },
+                Ok(b) => openai_chat(req, shared, &path, b),
                 Err(e) => oai_error(req, 400, &format!("bad request: {e}")),
             }
         }
@@ -481,14 +634,7 @@ fn handle(mut req: tiny_http::Request, shared: &Shared) {
                 Ok(b) => b,
                 Err(e) => return reply(req, 400, json!({"error": format!("bad request: {e}")})),
             };
-            let kind = if path == "/api/chat" { "chat" } else { "completion" };
-            match shared.engine(body.model.as_deref(), kind, &path) {
-                Ok((_turn, mut st)) => {
-                    let State { engine, info, .. } = &mut *st;
-                    generate(req, engine.as_mut().expect("loaded"), info.as_ref().expect("loaded"), body, path == "/api/chat");
-                }
-                Err((code, msg)) => reply(req, code, json!({"error": msg})),
-            }
+            generate(req, shared, &path, body, path == "/api/chat");
         }
         _ => reply(req, 404, json!({"error": "not found"})),
     }
@@ -562,8 +708,8 @@ fn build(engine: &Engine, body: &Body, chat: bool) -> Result<Request> {
     })
 }
 
-fn piece(info: &Info, chat: bool, text: &str, done: bool) -> Value {
-    let mut v = json!({"model": info.name, "created_at": now(), "done": done});
+fn piece(name: &str, chat: bool, text: &str, done: bool) -> Value {
+    let mut v = json!({"model": name, "created_at": now(), "done": done});
     if chat {
         v["message"] = json!({"role": "assistant", "content": text});
     } else {
@@ -582,36 +728,74 @@ fn finish(v: &mut Value, s: &Stats, total: Instant) {
     v["eval_duration"] = json!(s.gen_time.as_nanos() as u64);
 }
 
-fn generate(req: tiny_http::Request, engine: &mut Engine, info: &Info, body: Body, chat: bool) {
+/// Wait for a generation's first event: Ok once it runs, else the reply.
+fn started(rx: &Receiver<Ev>) -> std::result::Result<(), (u16, String)> {
+    match rx.recv() {
+        Ok(Ev::Started) => Ok(()),
+        Ok(Ev::Rejected(m)) => Err((400, m)),
+        Ok(Ev::Failed(m)) => Err((500, m)),
+        _ => Err((500, "generation stopped".into())),
+    }
+}
+
+/// The rest of a generation's events: text to `emit` (false cancels), then
+/// the result.
+fn drain(rx: Receiver<Ev>, emit: &mut dyn FnMut(&str) -> bool) -> std::result::Result<Stats, String> {
+    loop {
+        match rx.recv() {
+            Ok(Ev::Text(t)) => {
+                if !emit(&t) {
+                    return Err("cancelled".into());
+                }
+            }
+            Ok(Ev::Done(s)) => return Ok(s),
+            Ok(Ev::Failed(m)) => return Err(m),
+            Ok(_) | Err(_) => return Err("generation stopped".into()),
+        }
+    }
+}
+
+fn generate(req: tiny_http::Request, shared: &Shared, path: &str, body: Body, chat: bool) {
     let start = Instant::now();
+    let kind = if chat { "chat" } else { "completion" };
     // An empty request is Ollama's "load the model" ping.
     if (chat && body.messages.is_empty()) || (!chat && body.prompt.is_empty()) {
-        let mut v = piece(info, chat, "", true);
-        v["done_reason"] = json!("load");
-        return reply(req, 200, v);
+        return match shared.engine(body.model.as_deref(), kind, path) {
+            Ok((_turn, st)) => {
+                let mut v = piece(&st.info.as_ref().expect("loaded").name, chat, "", true);
+                v["done_reason"] = json!("load");
+                reply(req, 200, v)
+            }
+            Err((code, msg)) => reply(req, code, json!({"error": msg})),
+        };
     }
-    let request = match build(engine, &body, chat) {
-        Ok(r) if r.tokens.len() < engine.model.n_ctx => r,
-        Ok(r) => {
-            let msg = format!("prompt is {} tokens but the context holds {}", r.tokens.len(), engine.model.n_ctx);
-            return reply(req, 400, json!({"error": msg}));
-        }
-        Err(e) => return reply(req, 400, json!({"error": format!("{e:#}")})),
+    let (model, stream) = (body.model.clone(), body.stream.unwrap_or(true));
+    let make = Box::new(move |e: &Engine| match build(e, &body, chat) {
+        Ok(r) if r.tokens.len() < e.model.n_ctx => Ok(r),
+        Ok(r) => Err(format!("prompt is {} tokens but the context holds {}", r.tokens.len(), e.model.n_ctx)),
+        Err(e) => Err(format!("{e:#}")),
+    });
+    let (_turn, rx, name) = match shared.generation(model.as_deref(), kind, path, make) {
+        Ok(x) => x,
+        Err((code, msg)) => return reply(req, code, json!({"error": msg})),
     };
+    if let Err((code, msg)) = started(&rx) {
+        return reply(req, code, json!({"error": msg}));
+    }
 
-    if !body.stream.unwrap_or(true) {
+    if !stream {
         let mut all = String::new();
-        let result = engine.generate(&request, &mut |t| {
+        let result = drain(rx, &mut |t| {
             all.push_str(t);
             true
         });
         return match result {
             Ok(s) => {
-                let mut v = piece(info, chat, &all, true);
+                let mut v = piece(&name, chat, &all, true);
                 finish(&mut v, &s, start);
                 reply(req, 200, v)
             }
-            Err(e) => reply(req, 500, json!({"error": format!("{e:#}")})),
+            Err(e) => reply(req, 500, json!({"error": e})),
         };
     }
 
@@ -626,15 +810,16 @@ fn generate(req: tiny_http::Request, engine: &mut Engine, info: &Info, body: Bod
         let line = format!("{v}\n");
         write!(w, "{:x}\r\n{line}\r\n", line.len()).and_then(|_| w.flush()).is_ok()
     };
-    let result = engine.generate(&request, &mut |t| send(piece(info, chat, t, false)));
+    let result = drain(rx, &mut |t| send(piece(&name, chat, t, false)));
     match result {
         Ok(s) => {
-            let mut v = piece(info, chat, "", true);
+            let mut v = piece(&name, chat, "", true);
             finish(&mut v, &s, start);
             send(v);
         }
+        Err(e) if e == "cancelled" => return,
         Err(e) => {
-            send(json!({"error": format!("{e:#}")}));
+            send(json!({"error": e}));
         }
     }
     let _ = w.write_all(b"0\r\n\r\n").and_then(|_| w.flush());
@@ -764,17 +949,21 @@ fn oai_usage(s: &Stats) -> Value {
         "prompt_tokens_details": {"cached_tokens": s.cached_tokens}})
 }
 
-fn openai_chat(req: tiny_http::Request, engine: &mut Engine, info: &Info, body: OaiBody) {
-    let request = match oai_request(engine, &body) {
-        Ok(r) => r,
-        Err(msg) => return oai_error(req, 400, &msg),
+fn openai_chat(req: tiny_http::Request, shared: &Shared, path: &str, body: OaiBody) {
+    let (model, stream) = (body.model.clone(), body.stream);
+    let (_turn, rx, alias) = match shared.generation(model.as_deref(), "chat", path, Box::new(move |e: &Engine| oai_request(e, &body))) {
+        Ok(x) => x,
+        Err((code, msg)) => return oai_error(req, code, &msg),
     };
+    if let Err((code, msg)) = started(&rx) {
+        return oai_error(req, code, &msg);
+    }
     let created = unix_secs();
     let id = format!("chatcmpl-vulcan-{created}{:06}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_micros());
 
-    if !body.stream {
+    if !stream {
         let mut all = String::new();
-        let result = engine.generate(&request, &mut |t| {
+        let result = drain(rx, &mut |t| {
             all.push_str(t);
             true
         });
@@ -782,11 +971,11 @@ fn openai_chat(req: tiny_http::Request, engine: &mut Engine, info: &Info, body: 
             Ok(s) => reply(
                 req,
                 200,
-                json!({"id": id, "object": "chat.completion", "created": created, "model": info.alias,
+                json!({"id": id, "object": "chat.completion", "created": created, "model": alias,
                     "choices": [{"index": 0, "message": {"role": "assistant", "content": all}, "finish_reason": s.done_reason}],
                     "usage": oai_usage(&s)}),
             ),
-            Err(e) => oai_error(req, 500, &format!("{e:#}")),
+            Err(e) => oai_error(req, 500, &e),
         };
     }
 
@@ -800,21 +989,22 @@ fn openai_chat(req: tiny_http::Request, engine: &mut Engine, info: &Info, body: 
         write!(w, "{:x}\r\n{ev}\r\n", ev.len()).and_then(|_| w.flush()).is_ok()
     };
     let chunk = |delta: Value, finish: Option<&str>| {
-        json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": info.alias,
+        json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": alias,
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
     };
     if !send(&chunk(json!({"role": "assistant", "content": ""}), None).to_string()) {
         return;
     }
-    let result = engine.generate(&request, &mut |t| send(&chunk(json!({"content": t}), None).to_string()));
+    let result = drain(rx, &mut |t| send(&chunk(json!({"content": t}), None).to_string()));
     match result {
         Ok(s) => {
             let mut last = chunk(json!({}), Some(s.done_reason));
             last["usage"] = oai_usage(&s);
             send(&last.to_string());
         }
+        Err(e) if e == "cancelled" => return,
         Err(e) => {
-            send(&json!({"error": {"code": 500, "message": format!("{e:#}"), "type": "server_error"}}).to_string());
+            send(&json!({"error": {"code": 500, "message": e, "type": "server_error"}}).to_string());
         }
     }
     send("[DONE]");

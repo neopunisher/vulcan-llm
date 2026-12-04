@@ -110,6 +110,10 @@ enum Cmd {
         /// Model name reported on /v1 (like llama-server's --alias)
         #[arg(long)]
         alias: Option<String>,
+        /// Most requests decoded together as one batch (each also needs room
+        /// in the context for its prompt and max_tokens)
+        #[arg(long, default_value_t = 8)]
+        parallel: usize,
     },
     /// Measure prompt and generation speed
     Bench {
@@ -143,6 +147,18 @@ enum Cmd {
     Requant { input: PathBuf, output: PathBuf },
     /// Print token ids
     Tokenize { model: String, text: String },
+    /// Greedy decode of several prompts as one batch (eval_step), against each
+    /// prompt decoded alone; prints agreement and step speed
+    #[command(hide = true)]
+    Batchtest {
+        #[command(flatten)]
+        m: ModelArgs,
+        /// stream counts to test
+        #[arg(long, value_delimiter = ',', default_value = "1,2,4,8")]
+        streams: Vec<usize>,
+        #[arg(short, default_value_t = 64)]
+        n: usize,
+    },
     /// Compile the matmul kernels only (for RADV_DEBUG=shaders)
     #[command(hide = true)]
     CompileMatmuls,
@@ -225,21 +241,23 @@ fn resolve(model: &str) -> Result<PathBuf> {
     }
 }
 
-fn load(a: &ModelArgs) -> Result<Engine> {
+/// `n_slots`: streams the model can decode together (see `Model::eval_step`).
+fn load(a: &ModelArgs, n_slots: usize) -> Result<Engine> {
     let path = resolve(&a.model)?;
     let name = path.file_stem().context("bad model path")?.to_string_lossy().to_lowercase();
     let t0 = Instant::now();
     let g = gguf::Gguf::open(&path)?;
     let tok = Tokenizer::from_gguf(&g)?;
-    let mut model = model::Model::load(g, name, &model::LoadOptions { n_ctx: a.ctx, kv_q8: a.kv == "q8", vram_limit_mib: a.vram_limit, gpu_only: a.gpu_only })?;
+    let mut model = model::Model::load(g, name, &model::LoadOptions { n_ctx: a.ctx, kv_q8: a.kv == "q8", n_slots, vram_limit_mib: a.vram_limit, gpu_only: a.gpu_only })?;
     model.prefix_cache.budget = a.prefix_cache << 20;
     eprintln!(
-        "{} on {} ({} CUs): {} layers, ctx {}, {} MiB VRAM + {} MiB system RAM{}, loaded in {:.1}s",
+        "{} on {} ({} CUs): {} layers, ctx {}{}, {} MiB VRAM + {} MiB system RAM{}, loaded in {:.1}s",
         model.name,
         model.gpu.name,
         model.gpu.cu_count,
         model.hp.n_layer,
         model.n_ctx,
+        if model.n_slots > 1 { format!(" (up to {} streams)", model.n_slots) } else { String::new() },
         model.vram_bytes >> 20,
         model.host_bytes >> 20,
         if model.cpu_layers > 0 {
@@ -382,7 +400,7 @@ fn bench(mut e: Engine, n_prompt: usize, n_gen: usize, profile: bool) -> Result<
 
 /// Log-softmax of every position of `tokens` (fed one at a time) under the given KV precision.
 fn kv_logprobs(m: &ModelArgs, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
-    let mut e = load(m)?;
+    let mut e = load(m, 1)?;
     let mut out = Vec::with_capacity(tokens.len());
     for &t in tokens {
         let l = e.model.eval(&[t])?;
@@ -424,32 +442,112 @@ fn kv_cmp(mut m: ModelArgs, file: &std::path::Path, n: usize) -> Result<()> {
     Ok(())
 }
 
+fn batchtest(mut e: Engine, streams: &[usize], n_gen: usize) -> Result<()> {
+    let m = &mut e.model;
+    let vocab = m.hp.n_vocab as u32;
+    let most = streams.iter().copied().max().unwrap_or(1);
+    let prompts: Vec<Vec<u32>> = (0..most).map(|i| (0..(60 + 41 * i) as u32).map(|j| (500 + j * 7919 + i as u32 * 104729) % vocab.min(100_000)).collect()).collect();
+    let argmax = |l: &[f32]| l.iter().enumerate().fold((0, f32::MIN), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0 as u32;
+    // the gap between the best and second-best logit, where greedy outputs part
+    let margin = |l: &[f32]| {
+        let mut v: Vec<f32> = l.to_vec();
+        v.sort_by(|a, b| b.total_cmp(a));
+        v[0] - v[1]
+    };
+    let mut alone = Vec::new();
+    for p in &prompts {
+        m.truncate(0);
+        let mut l = m.eval(p)?;
+        let mut out = Vec::new();
+        let mut margins = Vec::new();
+        for _ in 0..n_gen {
+            let t = argmax(&l);
+            out.push(t);
+            margins.push(margin(&l));
+            l = m.eval(&[t])?;
+        }
+        alone.push((out, margins));
+    }
+    for &ns in streams {
+        let mut next = Vec::new();
+        // each stream gets an equal share of the cache
+        let share = m.n_ctx / ns / 64 * 64;
+        for (s, p) in prompts[..ns].iter().enumerate() {
+            m.truncate_slot(s, 0);
+            ensure!(p.len() + n_gen <= share, "-c {} is too small for {ns} streams of {} tokens", m.n_ctx, p.len() + n_gen);
+            m.place_slot(s, s * share, (s + 1) * share)?;
+            let l = m.eval_slot(s, p)?;
+            next.push(argmax(&l));
+        }
+        let mut outs: Vec<Vec<u32>> = vec![Vec::new(); ns];
+        m.enable_timing()?;
+        let t0 = Instant::now();
+        for _ in 0..n_gen {
+            let items: Vec<(usize, u32)> = next.iter().copied().enumerate().collect();
+            for (s, &t) in next.iter().enumerate() {
+                outs[s].push(t);
+            }
+            m.eval_step(&items)?;
+            let (raw, _) = m.step_logits(ns);
+            for (s, t) in next.iter_mut().enumerate() {
+                *t = argmax(&raw[s * vocab as usize..(s + 1) * vocab as usize]);
+            }
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        let mut report = Vec::new();
+        for s in 0..ns {
+            let (want, margins) = &alone[s];
+            match outs[s].iter().zip(want).position(|(a, b)| a != b) {
+                None => report.push("same".to_string()),
+                Some(k) => report.push(format!("differs at {k} (margin alone {:.4})", margins[k])),
+            }
+        }
+        let tm = &m.timing;
+        let per = |d: std::time::Duration| d.as_secs_f64() * 1e3 / n_gen as f64;
+        println!(
+            "{ns} streams: {:.2} ms/step (gpu {:.2}, inputs {:.2}, record {:.2}), {:.1} tok/s aggregate; vs alone: {}",
+            dt * 1e3 / n_gen as f64,
+            tm.gpu_ms / n_gen as f64,
+            per(tm.inputs),
+            per(tm.record),
+            (ns * n_gen) as f64 / dt,
+            report.join(", ")
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Run { m, prompt, raw, n, s } => run(load(&m)?, prompt, raw, n, s.params()),
-        Cmd::Serve { m, addr, alias } => {
+        Cmd::Run { m, prompt, raw, n, s } => run(load(&m, 1)?, prompt, raw, n, s.params()),
+        Cmd::Serve { m, addr, alias, parallel } => {
             let default = resolve(&m.model)?;
             let opts = (m.ctx, m.vram_limit, m.gpu_only, m.prefix_cache, m.kv.clone());
+            let slots = parallel.clamp(1, model::MAX_SLOTS);
             let loader = move |p: &std::path::Path| {
                 let a = ModelArgs { model: p.to_string_lossy().into_owned(), ctx: opts.0, vram_limit: opts.1, gpu_only: opts.2, prefix_cache: opts.3, kv: opts.4.clone() };
-                load(&a)
+                load(&a, slots)
             };
             server::serve(default, alias, &addr, Box::new(loader))
         }
-        Cmd::Bench { m, prompt_tokens, n, profile } => bench(load(&m)?, prompt_tokens, n, profile),
+        Cmd::Bench { m, prompt_tokens, n, profile } => bench(load(&m, 1)?, prompt_tokens, n, profile),
         Cmd::Selftest { m } => {
-            let worst = load(&m)?.model.selftest()?;
+            let worst = load(&m, 1)?.model.selftest()?;
             ensure!(worst < 1e-2, "selftest FAILED (worst relative error {worst:.2e})");
             println!("selftest passed (worst relative error {worst:.2e})");
             Ok(())
         }
         Cmd::Matbench { m, batch, nt } => {
-            let mut e = load(&m)?;
+            let mut e = load(&m, 1)?;
             if batch { e.model.matbench_batch(nt) } else { e.model.matbench() }
+        }
+        Cmd::Batchtest { m, streams, n } => {
+            let most = streams.iter().copied().max().unwrap_or(1);
+            batchtest(load(&m, most)?, &streams, n)
         }
         Cmd::CompileMatmuls => model::compile_matmuls(),
         Cmd::Top { m, text, k } => {
-            let mut e = load(&m)?;
+            let mut e = load(&m, 1)?;
             let tokens = e.tok.prompt(&text)?;
             let logits = e.model.eval(&tokens)?;
             let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);

@@ -4,7 +4,8 @@
 //   per token:  S <- exp(g) S ;  d = beta (v - S^T k) ;  S += k d^T ;  o = S^T q
 //   then o <- rmsnorm(o) * norm_w * silu(z)
 // q and k are L2-normalised per head (q also scaled by DK^-0.5). Key heads are
-// shared by nv/nk value heads.
+// shared by nv/nk value heads. Workgroup row y is one sequence: tokens
+// y*tps .. y*tps+tps-1, with the state of sequence slot seqs[y].
 layout(local_size_x = 128) in;
 const uint DK = 128;
 const uint DV = 128;
@@ -15,9 +16,10 @@ layout(set = 0, binding = 3) readonly buffer Z { float z[]; };      // [tok][nv*
 layout(set = 0, binding = 4) readonly buffer A { float a[]; };      // [nv]   -exp(A_log)
 layout(set = 0, binding = 5) readonly buffer DT { float dt_bias[]; };
 layout(set = 0, binding = 6) readonly buffer NW { float norm_w[]; }; // [DV]
-layout(set = 0, binding = 7) buffer S { float state[]; };           // [nv][DK][DV]
+layout(set = 0, binding = 7) buffer S { float state[]; };           // [slot][nv][DK][DV]
 layout(set = 0, binding = 8) writeonly buffer O { float o[]; };     // [tok][nv*DV]
-layout(push_constant) uniform P { uint n_tok; uint nk; uint nv; float eps; };
+layout(set = 0, binding = 9) readonly buffer Q { uint seqs[]; };
+layout(push_constant) uniform P { uint tps; uint nk; uint nv; float eps; };
 shared float qs[DK];
 shared float ks[DK];
 shared float os[DV];
@@ -31,9 +33,11 @@ void main() {
     uint key_dim = nk * DK;
     uint value_dim = nv * DV;
     uint conv_dim = 2u * key_dim + value_dim;
+    uint t0 = gl_WorkGroupID.y * tps;
+    uint sb = seqs[gl_WorkGroupID.y] * nv * DK * DV;
     float s[DK];
-    for (uint i = 0; i < DK; i++) s[i] = state[(hv * DK + i) * DV + j];
-    for (uint t = 0; t < n_tok; t++) {
+    for (uint i = 0; i < DK; i++) s[i] = state[sb + (hv * DK + i) * DV + j];
+    for (uint t = t0; t < t0 + tps; t++) {
         uint base = t * conv_dim;
         float qv = x[base + hk * DK + j];
         float kv_ = x[base + key_dim + hk * DK + j];
@@ -76,5 +80,5 @@ void main() {
         o[t * value_dim + hv * DV + j] = oj * inv * norm_w[j] * silu(z[t * value_dim + hv * DV + j]);
         barrier();
     }
-    for (uint i = 0; i < DK; i++) state[(hv * DK + i) * DV + j] = s[i];
+    for (uint i = 0; i < DK; i++) state[sb + (hv * DK + i) * DV + j] = s[i];
 }

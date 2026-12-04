@@ -8,6 +8,9 @@
 //  mode 0: rotate Q in place (dst aliases src)
 //  mode 1: rotate K, pack into the tiled K cache
 //  mode 2: pack V into the V cache
+// A token's cache position is where flash maps its own (last visible)
+// logical position through the token's gaps: pos0 + t unless the gaps place
+// it elsewhere (branches, or a sequence's slot when several are batched).
 // f16 cache: K [kv head][pos/64][hd/8][pos%64][8 halves], V [kv head][pos][hd halves].
 // KV8: the same tiling with signed bytes (K [..][pos%64][8 bytes], V
 // [kv head][pos][hd bytes]), then f32 scales [kv head][pos][hd/32] after all
@@ -17,6 +20,7 @@ layout(set = 0, binding = 0) buffer S { float src[]; };     // [slice][tok][rows
 layout(set = 0, binding = 1) readonly buffer T { vec2 cs[]; }; // [tok][n_rot] (cos, sin)
 layout(set = 0, binding = 2) buffer D { uint dst[]; };
 layout(set = 0, binding = 3) readonly buffer B { float bias[]; };
+layout(set = 0, binding = 4) readonly buffer G { uvec4 gap[]; };
 layout(push_constant) uniform P { uint mode; uint n_heads; uint hd; uint pos0; uint n_ctx; uint n_rot; uint n_slices; uint off; uint n_tok; uint has_bias; };
 
 float srcv(uint t, uint row) {
@@ -41,7 +45,10 @@ vec2 rotated(uint t, uint i, uint p) {
 void main() {
     uint h = gl_WorkGroupID.x;
     uint t = gl_WorkGroupID.y;
-    uint pos = pos0 + t;
+    uvec4 g = gap[t];
+    uint pos = pos0 + t - g.y - g.w; // logical position (wrapping arithmetic)
+    pos += pos >= g.x ? g.y : 0u;
+    pos += pos >= g.z ? g.w : 0u;
     uint half_d = hd / 2u;
     uint lane = gl_LocalInvocationID.x;
     uint row = (t * n_heads + h) * hd;

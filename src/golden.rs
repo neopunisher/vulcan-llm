@@ -63,7 +63,7 @@ fn top_k(l: &[f32], k: usize) -> Vec<(u32, f32)> {
 #[allow(clippy::too_many_arguments)]
 pub fn write(m: &ModelArgs, out: &Path, text: &Path, n: usize, prefill: usize, k: usize, tol: f32, source: &str) -> Result<()> {
     let text = std::fs::read_to_string(text).with_context(|| format!("reading {}", text.display()))?;
-    let mut e = load(m)?;
+    let mut e = load(m, 1)?;
     let mut tokens = e.tok.prompt(&text)?;
     ensure!(tokens.len() >= n, "the text has {} tokens, fewer than -n {n}", tokens.len());
     tokens.truncate(n);
@@ -116,7 +116,7 @@ pub fn check(m: &ModelArgs, file: &Path, tol: Option<f32>, prefill: Option<usize
     let tol = tol.unwrap_or(g.tol);
     let prefill = prefill.unwrap_or(g.prefill);
     ensure!((1..g.tokens.len()).contains(&prefill), "--prefill must be between 1 and {}", g.tokens.len() - 1);
-    let mut e = load(m)?;
+    let mut e = load(m, 1)?;
     if e.model.name != g.model {
         eprintln!("warning: golden is for {}, checking {}", g.model, e.model.name);
     }

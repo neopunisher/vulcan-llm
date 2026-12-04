@@ -547,7 +547,7 @@ pub fn cli(args: &[String]) -> Result<()> {
             let h = m.forward(&mut st, &ids);
             let want = log_softmax(&m.lm_logits(&h[h.len() - n..]));
             println!("cpu: {:.1}s", t0.elapsed().as_secs_f32());
-            let opts = crate::model::LoadOptions { n_ctx: 512, kv_q8: false, vram_limit_mib: None, gpu_only: true };
+            let opts = crate::model::LoadOptions { n_ctx: 512, kv_q8: false, n_slots: 1, vram_limit_mib: None, gpu_only: true };
             let mut gpu = crate::model::Model::load(Gguf::open(&resolve(model)?)?, "qwen35".into(), &opts)?;
             let mut got = Vec::new();
             for rep in 0..2 {
