@@ -23,6 +23,28 @@ macro_rules! spv {
     };
 }
 
+/// The batched matmul for `nt` vectors of `cols` columns (the column count is
+/// baked in: see shaders/matmul_batch.comp).
+fn batch_kernel(gpu: &Gpu, fmt: Fmt, nt: usize, cols: usize) -> Result<Kernel> {
+    gpu.kernel("matmul_batch", spv!("matmul_batch"), 3, &[fmt as u32, nt as u32, (cols / 4) as u32])
+}
+
+/// Compile every matmul variant and exit; with RADV_DEBUG=shaders this dumps
+/// their ISA without loading a model.
+pub fn compile_matmuls() -> Result<()> {
+    let gpu = Gpu::new()?;
+    for fmt in [Fmt::Q4K, Fmt::Q6K, Fmt::Q40, Fmt::Q80] {
+        for &nt in &WIDTHS {
+            if nt == 1 {
+                gpu.kernel("matmul", spv!("matmul"), 3, &[fmt as u32, 1])?;
+            } else {
+                batch_kernel(&gpu, fmt, nt, 3072)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub struct Matrix {
     buf: Buffer,
     pub fmt: Fmt,
@@ -108,8 +130,10 @@ struct Layer {
 }
 
 struct Kernels {
-    /// [format][index into WIDTHS]
-    matmul: [Vec<Kernel>; 4],
+    /// single token, [format]
+    matmul: [Kernel; 4],
+    /// batched, specialised on the column count; built at load: (format, width, cols)
+    matmul_batch: std::cell::RefCell<std::collections::HashMap<(Fmt, usize, usize), Kernel>>,
     /// [format], only for mixture-of-experts models
     moe: Vec<Kernel>,
     moe_batch: Vec<Kernel>,
@@ -272,6 +296,8 @@ struct Loader<'a> {
     /// while set, allocations go to CPU-cached system RAM (FFN of CPU layers)
     cpu_side: bool,
     cpu_bytes: u64,
+    /// (format, columns) of every matrix, for the batched kernels
+    shapes: Vec<(Fmt, usize)>,
 }
 
 type Perm<'a> = Option<&'a dyn Fn(usize) -> usize>;
@@ -347,6 +373,9 @@ impl Loader<'_> {
         let mut packed = vec![0u8; repack::packed_bytes(fmt, rows, cols)];
         repack::repack(fmt, rows, cols, data, &mut packed);
         let buf = self.put(&packed)?;
+        if !self.shapes.contains(&(fmt, cols)) {
+            self.shapes.push((fmt, cols));
+        }
         Ok(Matrix { buf, fmt, rows, cols, permuted: perm.is_some(), name: name.to_string(), cpu: self.cpu_side })
     }
 
@@ -473,15 +502,7 @@ impl Model {
 
         let gpu = Gpu::new()?;
         let spec_a = [(nh / nkv) as u32, hd as u32];
-        let mm = |fmt: Fmt| -> Result<Vec<Kernel>> {
-            WIDTHS
-                .iter()
-                .map(|&nt| {
-                    let name = if nt == 1 { "matmul" } else { "matmul_batch" };
-                    gpu.kernel(name, spv!("matmul"), 3, &[fmt as u32, nt as u32])
-                })
-                .collect()
-        };
+        let mm = |fmt: Fmt| gpu.kernel("matmul", spv!("matmul"), 3, &[fmt as u32, 1]);
         let experts = |name, spv: &[u8], n_bind, extra: &[u32]| -> Result<Vec<Kernel>> {
             if n_experts == 0 {
                 return Ok(Vec::new());
@@ -498,6 +519,7 @@ impl Model {
         };
         let k = Kernels {
             matmul: [mm(Fmt::Q4K)?, mm(Fmt::Q6K)?, mm(Fmt::Q40)?, mm(Fmt::Q80)?],
+            matmul_batch: Default::default(),
             moe,
             moe_batch,
             route: if n_experts > 0 {
@@ -530,7 +552,7 @@ impl Model {
             budget = budget.min(l << 20);
         }
         let staging = gpu.alloc(64 << 20, Mem::Host)?;
-        let mut ld = Loader { gpu: &gpu, g: &gguf, staging, vram_left: budget, vram_bytes: 0, host_bytes: 0, cpu_side: false, cpu_bytes: 0 };
+        let mut ld = Loader { gpu: &gpu, g: &gguf, staging, vram_left: budget, vram_bytes: 0, host_bytes: 0, cpu_side: false, cpu_bytes: 0, shapes: Vec::new() };
 
         // Hot buffers first so they always land in VRAM when anything does.
         let nb = N_BATCH;
@@ -763,6 +785,14 @@ impl Model {
             ld.put(&vec![0u8; bytes])?
         };
         let (vram_bytes, host_bytes, cpu_bytes, staging) = (ld.vram_bytes, ld.host_bytes, ld.cpu_bytes, ld.staging);
+        {
+            let mut cache = k.matmul_batch.borrow_mut();
+            for &(fmt, cols) in &ld.shapes {
+                for &nt in &WIDTHS[1..] {
+                    cache.insert((fmt, nt, cols), batch_kernel(&gpu, fmt, nt, cols)?);
+                }
+            }
+        }
         let cpu_layers = layers.iter().filter(|l| l.cpu_ffn).count();
         gpu.free(staging);
 
@@ -1134,14 +1164,7 @@ impl Model {
                 off += (n_slices * nt * m.rows * 4) as u64;
                 part
             };
-            // x must cover all NT vectors the shader reads, even unused ones.
-            debug_assert!(x.len >= (nt * m.cols * 4) as u64);
-            r.dispatch(
-                &self.k.matmul[m.fmt as usize][width],
-                &[m.buf.all(), x, dst],
-                &[(m.cols / repack::BLOCK) as u32, bps as u32, (m.cols / 4) as u32, m.rows as u32, n_tok as u32],
-                [m.rows.div_ceil(repack::TILE) as u32, n_slices as u32, 1],
-            );
+            self.mm_dispatch(r, m, x, dst, n_tok, bps, n_slices);
         }
         r.barrier();
         if !sliced.is_empty() {
@@ -1150,6 +1173,28 @@ impl Model {
             }
             r.barrier();
         }
+    }
+
+    /// One matmul dispatch over `n_slices` column slices of `bps` blocks each;
+    /// slice k writes its partial sums at dst[(k * n_tok + t) * rows + row].
+    #[allow(clippy::too_many_arguments)]
+    fn mm_dispatch(&self, r: &mut Rec, m: &Matrix, x: BufRange, dst: BufRange, n_tok: usize, bps: usize, n_slices: usize) {
+        let width = WIDTHS.iter().position(|&w| w >= n_tok).expect("chunk larger than N_BATCH");
+        // x must cover all NT vectors the shader reads, even unused ones.
+        debug_assert!(x.len >= (WIDTHS[width] * m.cols * 4) as u64);
+        let mut cache = self.k.matmul_batch.borrow_mut();
+        let k = if width == 0 {
+            &self.k.matmul[m.fmt as usize]
+        } else {
+            let nt = WIDTHS[width];
+            cache.entry((m.fmt, nt, m.cols)).or_insert_with(|| batch_kernel(&self.gpu, m.fmt, nt, m.cols).expect("matmul_batch pipeline"))
+        };
+        r.dispatch(
+            k,
+            &[m.buf.all(), x, dst],
+            &[(m.cols / repack::BLOCK) as u32, bps as u32, (m.cols / 4) as u32, m.rows as u32, n_tok as u32],
+            [m.rows.div_ceil(repack::TILE) as u32, n_slices as u32, 1],
+        );
     }
 
     fn reduce(&self, r: &mut Rec, part: BufRange, y: &Buffer, rows: usize, n_slices: usize, n_tok: usize) {
@@ -1164,16 +1209,9 @@ impl Model {
     /// One matmul whose partial sums are left unreduced for `add_norm`.
     /// Returns (partials, slice count); ends with a barrier.
     fn matmul_partial(&self, r: &mut Rec, m: &Matrix, x: BufRange, n_tok: usize) -> (BufRange, usize) {
-        let width = WIDTHS.iter().position(|&w| w >= n_tok).expect("chunk larger than N_BATCH");
         let (bps, n_slices) = slices_for(m.rows, m.cols, n_tok > 1);
         let dst = if n_slices == 1 { self.s.tmp.all() } else { self.s.part.all() };
-        debug_assert!(x.len >= (WIDTHS[width] * m.cols * 4) as u64);
-        r.dispatch(
-            &self.k.matmul[m.fmt as usize][width],
-            &[m.buf.all(), x, dst],
-            &[(m.cols / repack::BLOCK) as u32, bps as u32, (m.cols / 4) as u32, m.rows as u32, n_tok as u32],
-            [m.rows.div_ceil(repack::TILE) as u32, n_slices as u32, 1],
-        );
+        self.mm_dispatch(r, m, x, dst, n_tok, bps, n_slices);
         r.barrier();
         (dst, n_slices)
     }
@@ -1477,6 +1515,96 @@ impl Model {
 
     /// Time the single-vector matmul on each first-layer matrix and the output
     /// projection, at several slice counts. Reports effective weight bandwidth.
+    /// Batched (prefill) matmul speed per matrix and slice count, at N_BATCH tokens.
+    pub fn matbench_batch(&mut self) -> Result<()> {
+        const REPS: usize = 32;
+        let nt = N_BATCH;
+        let (l, a) = self.probe_layer();
+        let mut ms: Vec<&Matrix> = a.qkv.iter().collect();
+        ms.push(&a.wo);
+        match &l.ffn {
+            FeedForward::Gated { gate, up, down } => ms.extend([gate, up, down]),
+            FeedForward::Plain { up, down } => ms.extend([up, down]),
+            FeedForward::Experts { .. } => {}
+        }
+        let max_rows = ms.iter().map(|m| m.rows).max().unwrap_or(0);
+        let part = self.gpu.alloc((max_rows * nt * 32 * 4) as u64, Mem::Device)?;
+        let y = self.gpu.alloc((max_rows * nt * 4) as u64, Mem::Device)?;
+        let qp = self.gpu.query_pool()?;
+        // warm the clocks
+        {
+            let m = ms[ms.len() - 1];
+            let mut r = Rec::begin(&self.gpu, self.cb, None)?;
+            for _ in 0..40 {
+                let (bps, n) = slices_for(m.rows, m.cols, true);
+                self.mm_dispatch(&mut r, m, self.s.mid.all(), part.all(), nt, bps, n);
+                r.barrier();
+            }
+            r.end()?;
+            self.gpu.submit(self.cb, self.fence)?;
+            self.gpu.wait(self.fence)?;
+        }
+        println!("{:<26} {:>5} {:>11} {:>6} {:>6} {:>9} {:>9} {:>8}", "matrix", "fmt", "rows x cols", "slices", "waves", "mm us", "red us", "GFLOPS");
+        let mut tot = 0.0;
+        for m in ms {
+            let n_blocks = m.cols / repack::BLOCK;
+            let tiles = m.rows.div_ceil(repack::TILE);
+            let tuned = slices_for(m.rows, m.cols, true).1;
+            let mut best = f64::MAX;
+            for want in [1usize, 2, 3, 4, 6, 8, 12, 16, 24, 32] {
+                if want > n_blocks {
+                    break;
+                }
+                let bps = n_blocks.div_ceil(want);
+                let n_slices = n_blocks.div_ceil(bps);
+                if n_slices != want {
+                    continue;
+                }
+                let mut r = Rec::begin(&self.gpu, self.cb, Some(qp))?;
+                for _ in 0..REPS {
+                    let dst = if n_slices == 1 { y.all() } else { part.all() };
+                    self.mm_dispatch(&mut r, m, self.s.mid.all(), dst, nt, bps, n_slices);
+                    if n_slices > 1 {
+                        self.reduce(&mut r, part.all(), &y, m.rows, n_slices, nt);
+                    }
+                }
+                let names = r.end()?.unwrap_or_default();
+                self.gpu.submit(self.cb, self.fence)?;
+                self.gpu.wait(self.fence)?;
+                let ts = self.gpu.timestamps(qp, names.len() + 1)?;
+                let (mut mm, mut red) = (0u64, 0u64);
+                for i in 1..names.len() {
+                    // skip the first call (cold caches)
+                    let d = ts[i + 1] - ts[i];
+                    if names[i] == "reduce" { red += d } else if i >= (if n_slices > 1 { 2 } else { 1 }) { mm += d }
+                }
+                let k = self.gpu.ts_period_ns as f64 * 1e-3 / (REPS - 1) as f64;
+                let (mm, red) = (mm as f64 * k, red as f64 * k);
+                let flops = 2.0 * (m.rows * m.cols * nt) as f64;
+                best = best.min(mm + red);
+                println!(
+                    "{:<26} {:>5} {:>5}x{:<5} {:>5}{} {:>6} {:>9.1} {:>9.1} {:>8.0}",
+                    m.name,
+                    format!("{:?}", m.fmt),
+                    m.rows,
+                    m.cols,
+                    n_slices,
+                    if n_slices == tuned { "*" } else { " " },
+                    tiles * n_slices,
+                    mm,
+                    red,
+                    flops / (mm + red) * 1e-3
+                );
+            }
+            tot += best;
+        }
+        println!("sum of best per matrix: {tot:.1} us per {nt}-token chunk per layer");
+        for b in [part, y] {
+            self.gpu.free(b);
+        }
+        Ok(())
+    }
+
     pub fn matbench(&mut self) -> Result<()> {
         const REPS: usize = 64;
         let (l, a) = self.probe_layer();
@@ -1495,7 +1623,7 @@ impl Model {
             let mut r = Rec::begin(&self.gpu, self.cb, None)?;
             for _ in 0..250 {
                 r.dispatch(
-                    &self.k.matmul[o.fmt as usize][0],
+                    &self.k.matmul[o.fmt as usize],
                     &[o.buf.all(), self.s.mid.all(), y.all()],
                     &[(o.cols / repack::BLOCK) as u32, (o.cols / repack::BLOCK) as u32, (o.cols / 4) as u32, o.rows as u32, 1],
                     [o.rows.div_ceil(repack::TILE) as u32, 1, 1],
@@ -1524,7 +1652,7 @@ impl Model {
                 let mut r = Rec::begin(&self.gpu, self.cb, Some(qp))?;
                 for _ in 0..REPS {
                     r.dispatch(
-                        &self.k.matmul[m.fmt as usize][0],
+                        &self.k.matmul[m.fmt as usize],
                         &[m.buf.all(), self.s.mid.all(), y.all()],
                         &[n_blocks as u32, bps as u32, (m.cols / 4) as u32, m.rows as u32, 1],
                         [tiles as u32, n_slices as u32, 1],

@@ -128,11 +128,17 @@ enum Cmd {
     Matbench {
         #[command(flatten)]
         m: ModelArgs,
+        /// Time the batched (prefill) kernel instead, at N_BATCH tokens
+        #[arg(long)]
+        batch: bool,
     },
     /// Rewrite a GGUF with its 2-D Q4_K / Q6_K / Q4_0 matrices as Q8_0 (for testing the Q8_0 kernel)
     Requant { input: PathBuf, output: PathBuf },
     /// Print token ids
     Tokenize { model: String, text: String },
+    /// Compile the matmul kernels only (for RADV_DEBUG=shaders)
+    #[command(hide = true)]
+    CompileMatmuls,
     /// Qwen3.5 reference decoder on the CPU: top, gen
     #[command(hide = true)]
     Qwen35 { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
@@ -333,7 +339,11 @@ fn main() -> Result<()> {
             println!("selftest passed (worst relative error {worst:.2e})");
             Ok(())
         }
-        Cmd::Matbench { m } => load(&m)?.model.matbench(),
+        Cmd::Matbench { m, batch } => {
+            let mut e = load(&m)?;
+            if batch { e.model.matbench_batch() } else { e.model.matbench() }
+        }
+        Cmd::CompileMatmuls => model::compile_matmuls(),
         Cmd::Lfm2 { args } => lfm2::cli(&args),
         Cmd::Qwen35 { args } => qwen35::cli(&args),
         Cmd::Requant { input, output } => requant::requant(&input, &output),
