@@ -219,8 +219,8 @@ vulcan: `vulcan bench <model> -p 512 -n 128`. llama.cpp: its Vulkan backend
 | | prompt | generation |
 |---|---:|---:|
 | llama.cpp (Vulkan) | 278 tok/s | 41.3 tok/s |
-| vulcan | 367 tok/s | 52.5 tok/s |
-| | **+32%** | **+27%** |
+| vulcan | 376 tok/s | 58.5 tok/s |
+| | **+35%** | **+42%** |
 
 Two vulcan runs agreed within 0.5%, three llama.cpp runs within 1.5%. The
 llama.cpp build is old, so a current one may close part of the gap. Generation
@@ -244,7 +244,7 @@ greedy tokens are identical on all six, in both quants.
 
 Other numbers, no llama.cpp comparison (it cannot load these):
 
-- Qwen3.5 kev 0.8B (Q8_0): 1021 tok/s prompt, 106 tok/s generation.
+- Qwen3.5 kev 0.8B (Q8_0): 1086 tok/s prompt, 125 tok/s generation.
 - `POST /v1/systemone`, three questions (3, 2 and 3 options) about one
   ticket on Llama-3.2-3B, `"debias": "full"` (8 option rotations): 0.97 s once
   the "N/A" baselines are cached (1.25 s before batching), 2.2 s on the first

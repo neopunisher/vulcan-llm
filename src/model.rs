@@ -1184,6 +1184,18 @@ impl Model {
 
     /// Append `tokens` to the context and return the logits after the last one.
     pub fn eval(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let scale = self.logit_mul();
+        let raw = self.eval_raw(tokens)?;
+        let t = std::time::Instant::now();
+        let out = raw.iter().map(|&l| l * scale).collect();
+        self.timing.logits += t.elapsed();
+        Ok(out)
+    }
+
+    /// Like `eval`, but borrows the GPU readback unscaled (true logits are
+    /// these times `logit_mul()`), so the sampler can read it in place
+    /// instead of paying an n_vocab alloc + copy per token.
+    pub fn eval_raw(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         ensure!(!tokens.is_empty(), "no tokens to evaluate");
         if self.n_past() + tokens.len() > self.n_ctx {
             bail!("context full: {} + {} tokens > {} (raise --ctx)", self.n_past(), tokens.len(), self.n_ctx);
@@ -1192,12 +1204,13 @@ impl Model {
         for (i, chunk) in tokens.chunks(N_BATCH).enumerate() {
             self.eval_chunk(chunk, i + 1 == n_chunks, &[], &[])?;
         }
-        let t = std::time::Instant::now();
         let ptr = self.s.readback.ptr as *const f32;
-        let scale = 1.0 / self.hp.logit_scale;
-        let out = unsafe { std::slice::from_raw_parts(ptr, self.hp.n_vocab) }.iter().map(|&l| l * scale).collect();
-        self.timing.logits += t.elapsed();
-        Ok(out)
+        Ok(unsafe { std::slice::from_raw_parts(ptr, self.hp.n_vocab) })
+    }
+
+    /// Multiplier from the readback to logits (1 / the GGUF logit_scale).
+    pub fn logit_mul(&self) -> f32 {
+        1.0 / self.hp.logit_scale
     }
 
     /// Append `tokens` to the context and return the output-normed hidden state

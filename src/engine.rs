@@ -47,20 +47,22 @@ impl Engine {
         let cached = self.model.reuse(prompt, prompt.len() - 1)?;
 
         let mut sampler = Sampler::new(req.params.clone());
-        let t0 = Instant::now();
-        let mut logits = self.model.eval(&prompt[cached..])?;
-        let prompt_time = t0.elapsed();
-
+        let scale = self.model.logit_mul();
         let mut seen = prompt.clone();
+        let t0 = Instant::now();
+        let logits = self.model.eval_raw(&prompt[cached..])?;
+        let prompt_time = t0.elapsed();
+        let t1 = Instant::now();
+        // Sampled straight from the readback; the next eval overwrites it.
+        let mut next = sampler.sample(logits, scale, &seen);
+
         let mut utf8 = Utf8Stream::default();
         let mut pending = String::new();
         let mut count = 0;
         let mut reason = "length";
         let max = req.max_tokens.unwrap_or(usize::MAX);
-        let t1 = Instant::now();
         let mut cancelled = false;
         while count < max {
-            let next = sampler.sample(&mut logits, &seen);
             count += 1;
             if self.tok.stop.contains(&next) {
                 reason = "stop";
@@ -94,7 +96,7 @@ impl Engine {
             if count == max || self.model.n_past() >= self.model.n_ctx {
                 break;
             }
-            logits = self.model.eval(&[next])?;
+            next = sampler.sample(self.model.eval_raw(&[next])?, scale, &seen);
         }
         if !cancelled {
             if reason == "length" {

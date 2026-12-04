@@ -336,13 +336,15 @@ fn bench(mut e: Engine, n_prompt: usize, n_gen: usize, profile: bool) -> Result<
         e.model.enable_timing()?;
     }
     let mut sampler = sampler::Sampler::new(sampler::Params::default());
+    let scale = e.model.logit_mul();
     let mut t_sample = std::time::Duration::ZERO;
     let mut seen = prompt.clone();
     let t = Instant::now();
     for i in 0..n_gen {
-        let mut logits = e.model.eval(&[prompt[i % n_prompt]])?;
+        let logits = e.model.eval_raw(&[prompt[i % n_prompt]])?;
         let ts = Instant::now();
-        seen.push(sampler.sample(&mut logits, &seen));
+        let next = sampler.sample(logits, scale, &seen);
+        seen.push(next);
         t_sample += ts.elapsed();
     }
     let tg = t.elapsed().as_secs_f64();
