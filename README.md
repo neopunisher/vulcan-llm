@@ -148,9 +148,10 @@ each reads its own weights, so combined throughput is only 7% above a single
 copy. Benchmarks that need the whole card stop both services inside the GPU
 lock and start `llama-server` first, then the testbed, when done.
 
-Qwen2.5 0.5B does not load: its 896-wide matrices are not a multiple of the
-256-column blocks the kernels use. Llama 3.2 1B (117 tok/s generation, 965
-prompt) was faster than Qwen2.5 1.5B (96 / 706) in either quant.
+Llama 3.2 1B (117 tok/s generation, 965 prompt) was faster than Qwen2.5 1.5B
+(96 / 706) in either quant. Qwen2.5 0.5B did not load when the testbed was
+chosen (its 896-wide rows are not whole 256-column blocks); it does now, see
+Speed.
 
 ## Speed
 
@@ -169,6 +170,22 @@ vulcan: `vulcan bench <model> -p 512 -n 128`. llama.cpp: its Vulkan backend
 Two vulcan runs agreed within 0.5%, three llama.cpp runs within 1.5%. The
 llama.cpp build is old, so a current one may close part of the gap. Generation
 is memory-bound: vulcan's matmul reaches about 165 GB/s of the card's 182.
+
+Qwen2.5 0.5B Instruct, measured the same way (vulcan: mean of 3 runs;
+llama.cpp: 3 runs after a warm-up):
+
+| | Q4_K_M prompt | Q4_K_M generation | Q4_0 prompt | Q4_0 generation |
+|---|---:|---:|---:|---:|
+| llama.cpp (Vulkan) | 2090 tok/s | 113 tok/s | 2298 tok/s | 136 tok/s |
+| vulcan | 1531 tok/s | 164 tok/s | 1557 tok/s | 181 tok/s |
+| | −27% | **+45%** | −32% | **+33%** |
+
+Its Q4_K_M file stores the 896-wide matrices as Q5_0 (loaded as Q8_0) and the
+output projection as Q8_0, so it moves more bytes per token than the Q4_0
+file. Prompt processing is slower than llama.cpp's on this model (not yet
+looked into; the batch kernel was tuned on 3B shapes). Next-token log-probs on six prompts agree
+with llama.cpp to 0.006 for the top token and 0.035 over the top 10, and 64
+greedy tokens are identical on all six, in both quants.
 
 Other numbers, no llama.cpp comparison (it cannot load these):
 
@@ -190,7 +207,12 @@ Other numbers, no llama.cpp comparison (it cannot load these):
 
 - Architectures: `llama`, `qwen2`, `qwen3`, `phi3`, `gemma3` (text only),
   `nemotron`, `granitemoe`.
-- Weights: `Q4_K`, `Q6_K`, `Q4_0` matrices, `F32` vectors.
+- Weights: `Q4_K`, `Q6_K`, `Q4_0`, `Q8_0` and `Q5_0` matrices, `F32`
+  vectors. `Q5_0` is rewritten as `Q8_0` at load, exactly (each weight is
+  d·(q−16), q < 32). `Q4_0`/`Q5_0`/`Q8_0` rows need not be a multiple of 256
+  columns (Qwen2.5 0.5B is 896 wide): the partial last block of each row is
+  stored after the full ones and read by a tail path that pipelines for
+  whole-block matrices compile out (`TAIL` in `shaders/matmul*.comp`).
 - Tokenizers: byte-level BPE (Llama 3, Qwen2, Granite) and SentencePiece.
 
 Anything else is rejected at load time with the reason.

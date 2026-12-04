@@ -32,7 +32,16 @@ macro_rules! spv {
 /// The batched matmul for `nt` vectors of `cols` columns (the column count is
 /// baked in: see shaders/matmul_batch.comp).
 fn batch_kernel(gpu: &Gpu, fmt: Fmt, nt: usize, cols: usize) -> Result<Kernel> {
-    gpu.kernel("matmul_batch", spv!("matmul_batch"), 3, &[fmt as u32, nt as u32, (cols / 4) as u32])
+    let spec = [fmt as u32, nt as u32, (cols / 4) as u32, repack::tail(cols) as u32];
+    // whole-block rows leave TAIL at its default (compiled out)
+    let n = if spec[3] == 0 { 3 } else { 4 };
+    gpu.kernel("matmul_batch", spv!("matmul_batch"), 3, &spec[..n])
+}
+
+/// The single-token matmul; `tail` as in repack::tail.
+fn decode_kernel(gpu: &Gpu, fmt: Fmt, tail: usize) -> Result<Kernel> {
+    let spec = [fmt as u32, 1, tail as u32];
+    gpu.kernel("matmul", spv!("matmul"), 3, if tail == 0 { &spec[..2] } else { &spec })
 }
 
 /// Compile every matmul variant and exit; with RADV_DEBUG=shaders this dumps
@@ -141,6 +150,8 @@ struct Layer {
 struct Kernels {
     /// single token, [format]
     matmul: [Kernel; 4],
+    /// single token, rows ending in a partial block; built at load: (format, tail groups)
+    matmul_tail: std::cell::RefCell<std::collections::HashMap<(Fmt, usize), Kernel>>,
     /// batched, specialised on the column count; built at load: (format, width, cols)
     matmul_batch: std::cell::RefCell<std::collections::HashMap<(Fmt, usize, usize), Kernel>>,
     /// [format], only for mixture-of-experts models
@@ -388,9 +399,21 @@ impl Loader<'_> {
     fn quantized(&mut self, name: &str, cols: usize, rows: usize) -> Result<(Fmt, Vec<u8>)> {
         let t = self.info(name)?;
         ensure!(t.dims == [cols as u64, rows as u64], "{name}: shape {:?}, expected [{cols}, {rows}]", t.dims);
-        ensure!(cols % repack::BLOCK == 0, "{name}: {cols} columns is not a multiple of 256");
-        let fmt = Fmt::from_type(t.ty).with_context(|| name.to_string())?;
-        Ok((fmt, self.g.read(&t)?))
+        self.weights(&t)
+    }
+
+    /// A matrix's bytes in the format its kernel reads (Q5_0 becomes Q8_0).
+    /// Q4_0/Q8_0 rows may end in a partial 256-column block; K-quant rows cannot.
+    fn weights(&self, t: &TensorInfo) -> Result<(Fmt, Vec<u8>)> {
+        let fmt = Fmt::from_type(t.ty).with_context(|| t.name.clone())?;
+        let cols = t.dims[0] as usize;
+        ensure!(
+            cols.is_multiple_of(repack::BLOCK) || (cols.is_multiple_of(32) && matches!(fmt, Fmt::Q40 | Fmt::Q80)),
+            "{}: {cols} columns is not a multiple of 256",
+            t.name
+        );
+        let data = self.g.read(t)?;
+        Ok((fmt, if t.ty == GgmlType::Q5_0 { repack::q5_0_to_q8_0(&data) } else { data }))
     }
 
     fn pack(&mut self, name: &str, fmt: Fmt, cols: usize, data: &[u8], rows: usize, perm: Perm) -> Result<Matrix> {
@@ -457,8 +480,9 @@ impl Loader<'_> {
     fn experts(&mut self, name: &str, cols: usize, rows: usize, n: usize) -> Result<Experts> {
         let t = self.info(name)?;
         ensure!(t.dims == [cols as u64, rows as u64, n as u64], "{name}: shape {:?}", t.dims);
-        let fmt = Fmt::from_type(t.ty).with_context(|| name.to_string())?;
-        let data = self.g.read(&t)?;
+        // the expert kernels have no partial-block path
+        ensure!(cols.is_multiple_of(repack::BLOCK), "{name}: {cols} columns is not a multiple of 256");
+        let (fmt, data) = self.weights(&t)?;
         let one = repack::packed_bytes(fmt, rows, cols);
         let mut packed = vec![0u8; one * n];
         for (src, dst) in data.chunks_exact(data.len() / n).zip(packed.chunks_exact_mut(one)) {
@@ -473,7 +497,7 @@ impl Loader<'_> {
 /// their columns to give the 28 CUs enough waves; the best count differs
 /// between the memory-bound single-vector case and the ALU-bound batch.
 fn slices_for(rows: usize, cols: usize, batch: bool) -> (usize, usize) {
-    let n_blocks = cols / repack::BLOCK;
+    let n_blocks = repack::n_blocks(cols);
     let tiles = rows.div_ceil(repack::TILE);
     // Tuned on the R9 380 with Llama 3.2 3B.
     // 64 measured best end to end for one token: more slices win in isolation
@@ -595,7 +619,7 @@ impl Model {
         ensure!(n_experts <= 64, "more than 64 experts");
 
         let gpu = Gpu::new()?;
-        let mm = |fmt: Fmt| gpu.kernel("matmul", spv!("matmul"), 3, &[fmt as u32, 1]);
+        let mm = |fmt: Fmt| decode_kernel(&gpu, fmt, 0);
         let experts = |name, spv: &[u8], n_bind, extra: &[u32]| -> Result<Vec<Kernel>> {
             if n_experts == 0 {
                 return Ok(Vec::new());
@@ -612,6 +636,7 @@ impl Model {
         };
         let k = Kernels {
             matmul: [mm(Fmt::Q4K)?, mm(Fmt::Q6K)?, mm(Fmt::Q40)?, mm(Fmt::Q80)?],
+            matmul_tail: Default::default(),
             matmul_batch: Default::default(),
             moe,
             moe_batch,
@@ -688,10 +713,12 @@ impl Model {
         let qkv_fused = [q_rows, kw, kw].into_iter().map(|r| [false, true].map(|b| slices_for(r, e, b).1).into_iter().max().unwrap_or(1) * N_BATCH * r).sum::<usize>();
         let delta_part = if ssm.is_some() { part(cd, e) + part(vd, e) + 2 * part(nvh, e) } else { 0 };
         // Whether a gated FFN may be split between GPU and CPU (see `cpu_ff`).
+        // The CPU kernel reads neither Q8_0 (nor Q5_0, loaded as Q8_0) nor partial blocks.
         let splittable = !opts.gpu_only
-            && !gguf.tensors.iter().any(|t| t.ty == GgmlType::Q8_0)
+            && !gguf.tensors.iter().any(|t| matches!(t.ty, GgmlType::Q8_0 | GgmlType::Q5_0))
             && matches!(hp.ffn, Ffn::SiluGate | Ffn::GeluGate)
             && ff.is_multiple_of(repack::BLOCK)
+            && e.is_multiple_of(repack::BLOCK)
             && crate::cpu::available();
         let gated_part = |rows: usize| (2 * part(rows, e)).max(part(e, rows));
         let ffn_part = match hp.ffn {
@@ -932,6 +959,9 @@ impl Model {
             for &(fmt, cols) in &ld.shapes {
                 for &nt in &WIDTHS[1..] {
                     cache.insert((fmt, nt, cols), batch_kernel(&gpu, fmt, nt, cols)?);
+                }
+                if repack::tail(cols) != 0 {
+                    k.matmul_tail.borrow_mut().insert((fmt, repack::tail(cols)), decode_kernel(&gpu, fmt, repack::tail(cols))?);
                 }
             }
         }
@@ -1337,8 +1367,15 @@ impl Model {
         // x must cover all NT vectors the shader reads, even unused ones.
         debug_assert!(x.len >= (WIDTHS[width] * m.cols * 4) as u64);
         let mut cache = self.k.matmul_batch.borrow_mut();
-        let k = if width == 0 {
-            &self.k.matmul[m.fmt as usize]
+        let mut tails = None;
+        let k: &Kernel = if width == 0 {
+            match repack::tail(m.cols) {
+                0 => &self.k.matmul[m.fmt as usize],
+                t => tails
+                    .insert(self.k.matmul_tail.borrow_mut())
+                    .entry((m.fmt, t))
+                    .or_insert_with(|| decode_kernel(&self.gpu, m.fmt, t).expect("matmul pipeline")),
+            }
         } else {
             let nt = WIDTHS[width];
             cache.entry((m.fmt, nt, m.cols)).or_insert_with(|| batch_kernel(&self.gpu, m.fmt, nt, m.cols).expect("matmul_batch pipeline"))
@@ -1448,7 +1485,15 @@ impl Model {
         let gelu = self.hp.ffn == Ffn::GeluGate;
         // one token, both matrices unsliced and alike: gate, up and the
         // activation in one dispatch, no round trip through s.gate / s.up
-        if n == 1 && !self.k.glu.is_empty() && gate.fmt == up.fmt && gate.rows == up.rows && gate.cols == up.cols && slices_for(gate.rows, gate.cols, false).1 == 1 {
+        // (matmul_glu.comp has no partial-block path)
+        if n == 1
+            && !self.k.glu.is_empty()
+            && gate.fmt == up.fmt
+            && gate.rows == up.rows
+            && gate.cols == up.cols
+            && slices_for(gate.rows, gate.cols, false).1 == 1
+            && repack::tail(gate.cols) == 0
+        {
             r.dispatch(
                 &self.k.glu[gate.fmt as usize][gelu as usize],
                 &[gate.buf.all(), up.buf.all(), hn, s.mid.all()],
@@ -1799,7 +1844,7 @@ impl Model {
         println!("{:<26} {:>5} {:>11} {:>6} {:>6} {:>9} {:>9} {:>8}", "matrix", "fmt", "rows x cols", "slices", "waves", "mm us", "red us", "GFLOPS");
         let mut tot = 0.0;
         for m in ms {
-            let n_blocks = m.cols / repack::BLOCK;
+            let n_blocks = repack::n_blocks(m.cols);
             let tiles = m.rows.div_ceil(repack::TILE);
             let tuned = slices_for(m.rows, m.cols, true).1;
             let mut best = f64::MAX;
@@ -1874,12 +1919,7 @@ impl Model {
             let o = &self.output;
             let mut r = Rec::begin(&self.gpu, self.cb, None)?;
             for _ in 0..250 {
-                r.dispatch(
-                    &self.k.matmul[o.fmt as usize],
-                    &[o.buf.all(), self.s.mid.all(), y.all()],
-                    &[(o.cols / repack::BLOCK) as u32, (o.cols / repack::BLOCK) as u32, (o.cols / 4) as u32, o.rows as u32, 1],
-                    [o.rows.div_ceil(repack::TILE) as u32, 1, 1],
-                );
+                self.mm_dispatch(&mut r, o, self.s.mid.all(), y.all(), 1, repack::n_blocks(o.cols), 1);
                 r.barrier();
             }
             r.end()?;
@@ -1889,7 +1929,7 @@ impl Model {
         println!("{:<26} {:>5} {:>11} {:>6} {:>6} {:>9} {:>8}", "matrix", "fmt", "rows x cols", "slices", "waves", "us/call", "GB/s");
         for m in ms {
             let bytes = repack::packed_bytes(m.fmt, m.rows, m.cols) as f64;
-            let n_blocks = m.cols / repack::BLOCK;
+            let n_blocks = repack::n_blocks(m.cols);
             let tiles = m.rows.div_ceil(repack::TILE);
             let tuned = slices_for(m.rows, m.cols, false).1;
             for want in [1usize, 2, 3, 4, 6, 8, 12, 16] {
@@ -1903,12 +1943,7 @@ impl Model {
                 }
                 let mut r = Rec::begin(&self.gpu, self.cb, Some(qp))?;
                 for _ in 0..REPS {
-                    r.dispatch(
-                        &self.k.matmul[m.fmt as usize],
-                        &[m.buf.all(), self.s.mid.all(), y.all()],
-                        &[n_blocks as u32, bps as u32, (m.cols / 4) as u32, m.rows as u32, 1],
-                        [tiles as u32, n_slices as u32, 1],
-                    );
+                    self.mm_dispatch(&mut r, m, self.s.mid.all(), y.all(), 1, bps, n_slices);
                 }
                 let names = r.end()?.unwrap_or_default();
                 self.gpu.submit(self.cb, self.fence)?;
@@ -2114,8 +2149,8 @@ impl Model {
             ms.extend([gate, up, down]);
         }
         ms.push(&self.output);
-        // the CPU kernel does not read Q8_0 (such matrices never leave the GPU)
-        ms.retain(|m| !m.permuted && !m.name.ends_with(']') && m.fmt != Fmt::Q80);
+        // the CPU kernel reads neither Q8_0 nor partial blocks (such matrices never leave the GPU)
+        ms.retain(|m| !m.permuted && !m.name.ends_with(']') && m.fmt != Fmt::Q80 && m.cols.is_multiple_of(repack::BLOCK));
         let mut worst = 0.0f32;
         for m in ms {
             let t = self.gguf.tensor(&m.name).context("missing tensor")?;

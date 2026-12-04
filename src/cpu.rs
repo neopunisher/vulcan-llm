@@ -29,6 +29,7 @@ pub fn matvec(fmt: Fmt, data: &[u8], rows: usize, cols: usize, x: &[f32], y: &mu
     assert!(available(), "CPU matmul needs AVX2 and FMA");
     assert_eq!(x.len(), cols);
     assert_eq!(y.len(), rows);
+    assert!(cols.is_multiple_of(BLOCK), "the CPU kernel has no partial-block path");
     let tile_bytes = (cols / BLOCK) * fmt.rec() * TILE * 16;
     y.par_chunks_mut(TILE).enumerate().for_each(|(t, out)| {
         let tile = &data[t * tile_bytes..(t + 1) * tile_bytes];
