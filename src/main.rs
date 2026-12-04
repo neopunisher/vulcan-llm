@@ -106,9 +106,9 @@ enum Cmd {
         /// Model name reported on /v1 (like llama-server's --alias)
         #[arg(long)]
         alias: Option<String>,
-        /// Requests decoded together as one batch (each beside the first gets
-        /// ctx/parallel positions); 0 = one per 1024 positions of --ctx, up to 8
-        #[arg(long, default_value_t = 0)]
+        /// Most requests decoded together as one batch (each also needs room
+        /// in the context for its prompt and max_tokens)
+        #[arg(long, default_value_t = 8)]
         parallel: usize,
     },
     /// Measure prompt and generation speed
@@ -200,7 +200,7 @@ fn load(a: &ModelArgs, n_slots: usize) -> Result<Engine> {
         model.gpu.cu_count,
         model.hp.n_layer,
         model.n_ctx,
-        if model.n_slots > 1 { format!(" ({} streams, {} positions each beside the first)", model.n_slots, model.slot_len) } else { String::new() },
+        if model.n_slots > 1 { format!(" (up to {} streams)", model.n_slots) } else { String::new() },
         model.vram_bytes >> 20,
         model.host_bytes >> 20,
         if model.cpu_layers > 0 {
@@ -367,8 +367,12 @@ fn batchtest(mut e: Engine, streams: &[usize], n_gen: usize) -> Result<()> {
     }
     for &ns in streams {
         let mut next = Vec::new();
+        // each stream gets an equal share of the cache
+        let share = m.n_ctx / ns / 64 * 64;
         for (s, p) in prompts[..ns].iter().enumerate() {
             m.truncate_slot(s, 0);
+            ensure!(p.len() + n_gen <= share, "-c {} is too small for {ns} streams of {} tokens", m.n_ctx, p.len() + n_gen);
+            m.place_slot(s, s * share, (s + 1) * share)?;
             let l = m.eval_slot(s, p)?;
             next.push(argmax(&l));
         }
@@ -416,7 +420,7 @@ fn main() -> Result<()> {
         Cmd::Serve { m, addr, alias, parallel } => {
             let default = resolve(&m.model)?;
             let opts = (m.ctx, m.vram_limit, m.gpu_only, m.prefix_cache);
-            let slots = if parallel == 0 { (m.ctx / 1024).clamp(1, 8) } else { parallel.min(model::MAX_SLOTS) };
+            let slots = parallel.clamp(1, model::MAX_SLOTS);
             let loader = move |p: &std::path::Path| {
                 let a = ModelArgs { model: p.to_string_lossy().into_owned(), ctx: opts.0, vram_limit: opts.1, gpu_only: opts.2, prefix_cache: opts.3 };
                 load(&a, slots)

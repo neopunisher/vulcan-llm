@@ -1,5 +1,6 @@
 //! Prompt -> streamed text, shared by the CLI and the HTTP server.
 
+use crate::arch::Ffn;
 use crate::model::Model;
 use crate::sampler::{Params, Sampler};
 use crate::tokenizer::{Tokenizer, Utf8Stream};
@@ -126,8 +127,11 @@ pub struct Job {
 }
 
 /// A job decoding in a sequence slot; `next` is its token still to evaluate.
+/// It owns cache positions `base..end` until it ends.
 struct Active {
     slot: usize,
+    base: usize,
+    end: usize,
     st: Stream,
     job: Job,
     next: u32,
@@ -138,6 +142,32 @@ impl Active {
         let stats = self.st.finish(&mut *self.job.emit);
         (self.job.done)(Ok(stats));
     }
+}
+
+/// Cache positions a request needs to get everything it would get alone:
+/// its prompt plus one per generated token but the last, or the whole context
+/// when it sets no limit.
+fn need(m: &Model, req: &Request) -> usize {
+    let p = req.tokens.len();
+    req.max_tokens.map_or(m.n_ctx, |n| (p + n.saturating_sub(1)).max(p).min(m.n_ctx))
+}
+
+/// Whether positions `base..base + n` are free beside the `busy` (slot,
+/// base, end) reservations; each of those holds whole 64-position tiles.
+fn fits(n_ctx: usize, base: usize, n: usize, busy: &[(usize, usize, usize)]) -> bool {
+    base + n <= n_ctx && busy.iter().all(|&(_, lo, hi)| base + n <= lo || base >= hi.next_multiple_of(64))
+}
+
+/// The lowest 64-aligned base where `n` positions are free.
+fn first_fit(n_ctx: usize, n: usize, busy: &[(usize, usize, usize)]) -> Option<usize> {
+    let mut starts: Vec<usize> = std::iter::once(0).chain(busy.iter().map(|b| b.2.next_multiple_of(64))).collect();
+    starts.sort_unstable();
+    starts.into_iter().find(|&b| fits(n_ctx, b, n, busy))
+}
+
+/// Decode steps until `a` ends at the latest (its reservation is full).
+fn steps_left(m: &Model, a: &Active) -> usize {
+    (a.end - a.base).saturating_sub(m.slot_history(a.slot).len())
 }
 
 impl Engine {
@@ -168,12 +198,16 @@ impl Engine {
         Ok(st.finish(emit))
     }
 
-    /// Run generations side by side until none is left: each new job's prompt
-    /// is evaluated on its own in a free sequence slot, then the job joins the
-    /// decode batch, whose streams evaluate one token each per step, as one
-    /// batch. `poll` hands over newly arrived jobs; `idle` says nothing is
-    /// running, and an empty answer then ends the call. Jobs start in order:
-    /// one that waits for a slot holds back those behind it.
+    /// Run generations side by side until none is left: each new job
+    /// reserves the cache positions it needs (`need`), its prompt is
+    /// evaluated on its own, then it joins the decode batch, whose streams
+    /// evaluate one token each per step, as one batch. `poll` hands over
+    /// newly arrived jobs; `idle` says nothing is running, and an empty answer
+    /// then ends the call.
+    ///
+    /// Jobs start in order. When the first waiting one does not fit, a later
+    /// one may start only if it is sure to end (by its token limit) before the
+    /// first could start anyway, so it never delays it.
     pub fn serve_batch(&mut self, poll: &mut dyn FnMut(&Engine, bool) -> Vec<Job>) {
         let mut waiting: VecDeque<Job> = VecDeque::new();
         let mut active: Vec<Active> = Vec::new();
@@ -182,17 +216,11 @@ impl Engine {
             if active.is_empty() && waiting.is_empty() {
                 return;
             }
-            while let Some(slot) = waiting.front().and_then(|j| self.pick_slot(&j.req.tokens, &active)) {
-                let job = waiting.pop_front().expect("front");
-                if let Some(a) = self.start(slot, job) {
-                    active.push(a);
-                }
-            }
-            // a stream stops where the cache it may use ends
-            let room: Vec<usize> = active.iter().map(|a| self.room(a.slot, &active)).collect();
-            let (full, go): (Vec<_>, Vec<_>) = active.drain(..).zip(room).partition(|(a, room)| self.model.slot_history(a.slot).len() >= *room);
-            full.into_iter().for_each(|(a, _)| a.done());
-            active = go.into_iter().map(|x| x.0).collect();
+            self.admit(&mut waiting, &mut active);
+            // a stream stops where its reservation ends
+            let (full, go): (Vec<_>, Vec<_>) = active.drain(..).partition(|a| steps_left(&self.model, a) == 0);
+            full.into_iter().for_each(Active::done);
+            active = go;
             if active.is_empty() {
                 continue;
             }
@@ -218,14 +246,95 @@ impl Engine {
         }
     }
 
+    /// Start the waiting jobs that may start (see `serve_batch`).
+    fn admit(&mut self, waiting: &mut VecDeque<Job>, active: &mut Vec<Active>) {
+        while let Some(job) = waiting.front() {
+            let n = need(&self.model, &job.req);
+            let Some(at) = self.place(&job.req.tokens, n, active.iter().map(|a| (a.slot, a.base, a.end))) else { break };
+            let job = waiting.pop_front().expect("front");
+            if let Some(a) = self.start(at, n, job) {
+                active.push(a);
+            }
+        }
+        let Some(head) = waiting.front() else { return };
+        // the soonest step the head fits if every stream runs to its limit
+        let head_need = need(&self.model, &head.req);
+        let mut ends: Vec<usize> = active.iter().map(|a| steps_left(&self.model, a)).collect();
+        ends.sort_unstable();
+        ends.dedup();
+        let Some(by) = ends.into_iter().find(|&t| {
+            let left = active.iter().filter(|a| steps_left(&self.model, a) > t).map(|a| (a.slot, a.base, a.end));
+            self.place(&head.req.tokens, head_need, left).is_some()
+        }) else {
+            return;
+        };
+        let mut i = 1;
+        while i < waiting.len() {
+            let req = &waiting[i].req;
+            let n = need(&self.model, req);
+            // steps it may run: until its reservation is full
+            if n.saturating_sub(req.tokens.len()) <= by
+                && let Some(at) = self.place(&req.tokens, n, active.iter().map(|a| (a.slot, a.base, a.end)))
+            {
+                let job = waiting.remove(i).expect("index");
+                if let Some(a) = self.start(at, n, job) {
+                    active.push(a);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Where a prompt needing `n` positions can go beside the `busy` (slot,
+    /// base, end) reservations: (slot, base). In place at a free slot whose
+    /// cache already holds a useful part of it, else at the lowest free
+    /// position (slot 0 there if that is 0).
+    fn place(&self, prompt: &[u32], n: usize, busy: impl Iterator<Item = (usize, usize, usize)>) -> Option<(usize, usize)> {
+        let m = &self.model;
+        let busy: Vec<(usize, usize, usize)> = busy.collect();
+        let free_slot = |s: usize| !busy.iter().any(|b| b.0 == s);
+        let fits = |base: usize| fits(m.n_ctx, base, n, &busy);
+        const USEFUL: usize = 16;
+        let live = (0..m.n_slots)
+            .filter(|&s| free_slot(s) && fits(m.slot_base(s)))
+            .map(|s| (m.live_prefix(s, prompt, prompt.len().saturating_sub(1)), s))
+            .filter(|x| x.0 >= USEFUL)
+            .max_by_key(|&(c, s)| (c, s == 0, usize::MAX - s));
+        if let Some((_, s)) = live {
+            return Some((s, m.slot_base(s)));
+        }
+        let base = first_fit(m.n_ctx, n, &busy)?;
+        if base == 0 {
+            return free_slot(0).then_some((0, 0));
+        }
+        // a side slot: one already there, else the one holding least
+        (1..m.n_slots).filter(|&s| free_slot(s)).min_by_key(|&s| (m.slot_base(s) != base, m.slot_history(s).len())).map(|s| (s, base))
+    }
+
+    /// Whether `n` streams decode faster as one batch than one by one. A
+    /// mixture of experts gains nothing at 2 (each token reads its own
+    /// experts).
+    fn batch_pays(&self, n: usize) -> bool {
+        !matches!(self.model.hp.ffn, Ffn::Experts { .. }) || n >= 3
+    }
+
     /// Evaluate every stream's next token and sample the one after it.
     fn step(&mut self, active: &mut [Active]) -> Result<Vec<u32>> {
-        if let [a] = active
-            && a.slot == 0
-        {
-            // alone in slot 0: exactly the single-stream path
-            let mut logits = self.model.eval(&[a.next])?;
-            return Ok(vec![a.st.sampler.sample(&mut logits, &a.st.seen)]);
+        if active.len() == 1 || !self.batch_pays(active.len()) {
+            let mut picks = Vec::with_capacity(active.len());
+            for a in active.iter_mut() {
+                let mut logits = if a.slot == 0 {
+                    // exactly the single-stream path
+                    self.model.eval(&[a.next])?
+                } else {
+                    self.model.eval_step(&[(a.slot, a.next)])?;
+                    let (raw, scale) = self.model.step_logits(1);
+                    raw.iter().map(|&l| l * scale).collect()
+                };
+                picks.push(a.st.sampler.sample(&mut logits, &a.st.seen));
+            }
+            return Ok(picks);
         }
         let items: Vec<(usize, u32)> = active.iter().map(|a| (a.slot, a.next)).collect();
         self.model.eval_step(&items)?;
@@ -241,38 +350,13 @@ impl Engine {
             .collect())
     }
 
-    /// Positions slot `s` may fill while `active` run: slot 0 stops below the
-    /// side slots in use.
-    fn room(&self, s: usize, active: &[Active]) -> usize {
-        let m = &self.model;
-        if s > 0 {
-            return m.slot_cap(s);
-        }
-        active.iter().filter(|a| a.slot > 0).map(|a| m.slot_base(a.slot)).min().unwrap_or(m.n_ctx)
-    }
-
-    /// A free slot for `prompt`, if one has room for it and a token more: the
-    /// one already holding the longest part of it, slot 0 on a tie.
-    fn pick_slot(&self, prompt: &[u32], active: &[Active]) -> Option<usize> {
-        let m = &self.model;
-        let busy = |s: usize| active.iter().any(|a| a.slot == s);
-        let slot0 = active.iter().find(|a| a.slot == 0).map(|_| m.slot_history(0).len());
-        (0..m.n_slots)
-            .filter(|&s| !busy(s))
-            .filter(|&s| match s {
-                0 => prompt.len() < self.room(0, active),
-                // a side slot must not hold positions slot 0 is using
-                _ => prompt.len() < m.slot_cap(s) && slot0.is_none_or(|n| n <= m.slot_base(s)),
-            })
-            .max_by_key(|&s| (m.slot_history(s).iter().zip(prompt).take_while(|(a, b)| a == b).count(), s == 0, usize::MAX - s))
-    }
-
-    /// Evaluate a job's prompt in `slot` and take its first token; None when
-    /// it is already done.
-    fn start(&mut self, slot: usize, mut job: Job) -> Option<Active> {
+    /// Place a job at `(slot, base)` with `n` positions, evaluate its prompt
+    /// and take its first token; None when it is already done.
+    fn start(&mut self, (slot, base): (usize, usize), n: usize, mut job: Job) -> Option<Active> {
         let prompt = &job.req.tokens;
         let res = (|| -> Result<(usize, Vec<f32>, Duration)> {
             ensure!(!prompt.is_empty(), "empty prompt");
+            self.model.place_slot(slot, base, base + n)?;
             let cached = self.model.reuse_slot(slot, prompt, prompt.len() - 1)?;
             let t0 = Instant::now();
             let logits = self.model.eval_prompt(slot, prompt, cached)?;
@@ -291,11 +375,36 @@ impl Engine {
             let t = st.sampler.sample(&mut logits, &st.seen);
             next = st.accept(&self.tok, t, &mut *job.emit).then_some(t);
         }
-        let a = Active { slot, st, job, next: next.unwrap_or(0) };
+        let a = Active { slot, base, end: base + n, st, job, next: next.unwrap_or(0) };
         if next.is_none() {
             a.done();
             return None;
         }
         Some(a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_fit_reservations() {
+        // empty cache: from 0, the whole context at most
+        assert_eq!(first_fit(8192, 8192, &[]), Some(0));
+        assert_eq!(first_fit(8192, 8193, &[]), None);
+        // after a stream at 0..1570: the next tile
+        let busy = [(0, 0, 1570)];
+        assert_eq!(first_fit(8192, 430, &busy), Some(1600));
+        // a hole below a later reservation is used when big enough
+        let busy = [(1, 1024, 2000), (2, 2048, 8000)];
+        assert_eq!(first_fit(8192, 1024, &busy), Some(0));
+        assert_eq!(first_fit(8192, 1025, &busy), None);
+        assert_eq!(first_fit(8192, 192, &busy), Some(0));
+        let busy = [(0, 0, 100), (1, 1024, 2000)];
+        assert_eq!(first_fit(8192, 896, &busy), Some(128));
+        assert_eq!(first_fit(8192, 897, &busy), Some(2048));
+        // never past the end
+        assert_eq!(first_fit(4096, 2100, &[(0, 0, 2000)]), None);
     }
 }

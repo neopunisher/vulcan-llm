@@ -40,7 +40,9 @@ that share (AVX2, all cores, `src/cpu.rs`) while the GPU computes the rest of
 the same layer; the two partial sums are added on the GPU. DDR4 gives the CPU
 ~30 GB/s where the GPU gets ~10 GB/s over PCIe, and splitting every layer
 hides the GPU's FFN time under the CPU's instead of running them back to back.
-Prompt batches run both shares on the GPU, reading the same copy.
+Prompt batches run both shares on the GPU, reading the same copy; a decode
+step of several streams (up to 8) keeps the CPU's share on the CPU, which
+reads each weight once for all of them (`cpu::matmat`).
 `--gpu-only` turns this off. Weights also use the 256 MiB host-visible window
 of VRAM, a separate heap that RADV reports beside the main one.
 
@@ -183,26 +185,41 @@ Anything else is rejected at load time with the reason.
 - **Batched decoding across requests.** Generation reads every weight once
   per token whatever the batch, so concurrent streams are decoded as one
   batch: each step evaluates one token per stream (`Model::eval_step`), and 4
-  tokens cost about what 1 does (Llama 3B: 23 vs 16 ms; kev: 12 vs 8 ms). The
-  KV cache is split into sequence slots: slot 0 starts at position 0 and may
-  use the whole cache when alone; slot s ≥ 1 owns the `ctx/parallel`
-  positions ending s−1 slots below the top. A token reaches its slot through
-  the branch gaps (the first gap jumps to the slot, the second sets the causal
-  count), so flash attention needs no change; the KV store maps the token's
-  own position the same way. Hybrid models keep one recurrent state per slot.
-  A new request's prompt is evaluated on its own in a free slot (the one
-  holding the longest part of it), then joins the batch; each stream samples
-  with its own parameters, on its own core. A stream alone in slot 0 takes the
-  single-token path unchanged.
+  tokens cost about what 1 does (Llama 3B: 23 vs 16 ms; kev: 12 vs 8 ms).
+  Each request reserves a contiguous range of the KV cache when it starts:
+  its prompt plus `max_tokens` (minus one: the last token is never
+  evaluated), or the whole context when it sets no limit, so no stream ever
+  gets less than it would alone. The range goes where the cache already
+  holds a useful part of the prompt (16+ tokens), else at the lowest free
+  position (first fit, 64-aligned). A request that does not fit waits; later
+  ones may go ahead only if their limit makes them end before the first
+  waiting one could start anyway (counting every running stream as running
+  to its limit), so it is never delayed. A stream runs in a sequence slot
+  (its recurrent state on hybrid models, and its row of logits); slot 0 is
+  always at position 0, and a stream alone there takes the single-stream
+  path unchanged. A token reaches its range through the branch gaps (the
+  first gap jumps to the range, the second sets the causal count), so flash
+  attention needs no change; the KV store maps the token's own position the
+  same way. A new request's prompt is evaluated on its own, then joins the
+  batch; each stream samples with its own parameters, on its own core.
+  Batching pays from 2 streams on dense models, including those whose FFN
+  is split with the CPU; a mixture of experts (Granite) reads each token's
+  own experts, so 2 streams cost two single-token steps and are run that
+  way, batched from 3. Its batched output can differ from a stream run
+  alone: grouping tokens by expert changes the order of the sums (~2e-3), as
+  in its prompt batches.
 - **Prefix cache.** When a request is about to drop 128 or more cached tokens,
   the KV cache for them is first copied to system RAM; a later prompt that
   shares at least 16 more tokens with a saved prefix than with the live cache
   gets it copied back over PCIe (tens of ms per 1000 tokens) into whichever
-  slot it runs in, instead of prefilling it. Least recently used snapshots go
+  range it runs in, instead of prefilling it; so does a cached range that
+  another request is about to overwrite. Least recently used snapshots go
   first. A hybrid (recurrent) model's state cannot be truncated, so its
   snapshots also hold the recurrent state and are restored only whole; each
-  prompt saves one just before its last token, where a repeat (or a chat's
-  next turn) starts.
+  prompt of 65+ new tokens saves one at its last 32-token chunk boundary
+  before its last token, where a repeat (or a chat's next turn) starts. The
+  chunks are the ones evaluated anyway, so it costs only the copy (~2.5 ms
+  for kev).
 - **Fused residual + norm** (`shaders/addnorm.comp`): the sliced matmul's
   partial sums, the residual add and the next RMSNorm/LayerNorm in one
   dispatch, since each barrier-separated stage costs the GPU ~10 µs of idle.
@@ -211,14 +228,13 @@ Anything else is rejected at load time with the reason.
 
 - No tool calls or JSON-schema output (llama-server without `--jinja` has neither).
 
-- Generations run side by side up to `--parallel` (default one per 1024
-  positions of `-c`, at most 8). Beside a stream in slot 0, each gets
-  `ctx/parallel` positions and stops with `length` when they are full; a prompt
-  too long for one waits for slot 0. A new prompt is evaluated while the
-  others pause. Decisions run alone. One model is resident at a time. Swapping
-  costs the load
-  time: 2–6 s from the page cache, disk speed otherwise (~20 s per 2 GB from
-  the USB Seagate).
+- Generations run side by side up to `--parallel` (default 8), as long as
+  each fits its prompt plus `max_tokens` (`num_predict`) in the context
+  beside the others (`-c`); one that does not fit, or sets no limit (it
+  reserves the whole context, as it may use it alone), waits for room. A new
+  prompt is evaluated while the others pause. Decisions run alone. One model
+  is resident at a time. Swapping costs the load time: 2–6 s from the page
+  cache, disk speed otherwise (~20 s per 2 GB from the USB Seagate).
 - The server has no authentication. It rejects browser requests from non-local
   origins; keep it bound to localhost.
 - Output matches llama.cpp token for token on the test prompts, except where two

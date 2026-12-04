@@ -20,6 +20,9 @@ const VRAM_HEADROOM: u64 = 64 << 20;
 const WINDOW_HEADROOM: u64 = 32 << 20;
 /// Kept unplanned when placing layers: norms, biases and other small tensors.
 const VRAM_SLACK: u64 = 16 << 20;
+/// Decode steps of up to this many streams keep the CPU's FFN share on the
+/// CPU (`cpu::matmat`); bigger batches (prompts) read it over PCIe instead.
+const CPU_DECODE_MAX: usize = 8;
 /// Tokens that share one read of an expert's weights.
 const MOE_GROUP: usize = 4;
 /// Most sequence slots (streams decoded together); each adds a row of logits.
@@ -233,12 +236,14 @@ pub struct Model {
     fence_par: vk::Fence,
     /// tokens currently held in the KV cache (slot 0)
     pub history: Vec<u32>,
-    /// Sequence slots for decoding several streams as one batch. Slot 0 starts
-    /// at cache position 0 and may use the whole cache; slot s >= 1 owns the
-    /// `slot_len` positions ending at n_ctx - (s-1)*slot_len, so the side
-    /// slots fill the cache from the top while slot 0 grows from the bottom.
+    /// Sequence slots for decoding several streams as one batch: each has its
+    /// own recurrent state, row of logits, and tokens cached from a base
+    /// position in the KV cache (a multiple of 64). Slot 0's base is always 0
+    /// (the single-sequence paths use it); the others move where the caller
+    /// places them (`place_slot`). Slots' cached ranges never overlap: writing
+    /// over another slot's positions drops them from it.
     pub n_slots: usize,
-    pub slot_len: usize,
+    bases: Vec<usize>,
     /// tokens held by slots 1.. (index s-1)
     side: Vec<Vec<u32>>,
     pub prefix_cache: PrefixCache,
@@ -268,8 +273,9 @@ const SNAPSHOT_MIN: usize = 128;
 /// A snapshot is restored only if it covers this many more tokens than the live cache.
 const RESTORE_GAIN: usize = 16;
 const MAX_SNAPSHOTS: usize = 32;
-/// A hybrid model saves a prompt's snapshot when it saves this much prefill.
-const HYBRID_SNAPSHOT_MIN: usize = 32;
+/// A hybrid model saves a prompt's snapshot when it saves this much prefill
+/// (kev: the copy costs ~2.5 ms, 64 tokens of prefill ~60 ms).
+const HYBRID_SNAPSHOT_MIN: usize = 64;
 
 /// Saved KV prefixes: a request that shares a long prefix with an earlier one,
 /// but not with the one just before it, restores it instead of prefilling.
@@ -550,15 +556,17 @@ fn end_segment_then(
     Ok(())
 }
 
-/// One token's gated FFN on the CPU: out = down(act(gate(x)) * up(x)).
-fn cpu_ffn(ffn: &FeedForward, kind: Ffn, x: &[f32], out: &mut [f32]) {
+/// `n` tokens' gated FFN on the CPU: out = down(act(gate(x)) * up(x)), each
+/// token's computed exactly as alone (`cpu::matmat`).
+fn cpu_ffn(ffn: &FeedForward, kind: Ffn, n: usize, x: &[f32], out: &mut [f32]) {
     let FeedForward::Gated { gate, up, down } = ffn else { unreachable!("CPU FFN is only placed for gated networks") };
-    let mut g = vec![0f32; gate.rows];
-    let mut u = vec![0f32; up.rows];
+    let mut g = vec![0f32; n * gate.rows];
+    let mut u = vec![0f32; n * up.rows];
     // plain slices: the matrices themselves hold raw pointers and are not Sync
     let (gw, uw) = (gate.host_bytes(), up.host_bytes());
     let ((gf, gr, gc), (uf, ur, uc)) = ((gate.fmt, gate.rows, gate.cols), (up.fmt, up.rows, up.cols));
-    rayon::join(|| crate::cpu::matvec(gf, gw, gr, gc, x, &mut g), || crate::cpu::matvec(uf, uw, ur, uc, x, &mut u));
+    let mm = |f, w, r, c, x: &[f32], y: &mut [f32]| if n == 1 { crate::cpu::matvec(f, w, r, c, x, y) } else { crate::cpu::matmat(f, w, r, c, n, x, y) };
+    rayon::join(|| mm(gf, gw, gr, gc, x, &mut g), || mm(uf, uw, ur, uc, x, &mut u));
     for (a, b) in g.iter_mut().zip(&u) {
         // same formulas as shaders/elt.comp
         *a = if kind == Ffn::GeluGate {
@@ -567,7 +575,7 @@ fn cpu_ffn(ffn: &FeedForward, kind: Ffn, x: &[f32], out: &mut [f32]) {
             *a / (1.0 + (-*a).exp()) * b
         };
     }
-    crate::cpu::matvec(down.fmt, down.host_bytes(), down.rows, down.cols, &g, out);
+    mm(down.fmt, down.host_bytes(), down.rows, down.cols, &g, out);
 }
 
 /// Flash attention work split for one layer: (waves per GQA group, position
@@ -603,8 +611,6 @@ impl Model {
         ensure!(n_experts <= 64, "more than 64 experts");
 
         let n_slots = opts.n_slots.clamp(1, MAX_SLOTS);
-        let slot_len = if n_slots > 1 { n_ctx / n_slots / 64 * 64 } else { n_ctx };
-        ensure!(slot_len >= 64, "context {n_ctx} is too small for {n_slots} slots");
         let gpu = Gpu::new()?;
         let mm = |fmt: Fmt| gpu.kernel("matmul", spv!("matmul"), 3, &[fmt as u32, 1]);
         let experts = |name, spv: &[u8], n_bind, extra: &[u32]| -> Result<Vec<Kernel>> {
@@ -729,8 +735,8 @@ impl Model {
             seqs: gpu.alloc((nb * 4) as u64, Mem::Host)?,
             rope: f(&mut ld, rope_floats)?,
             readback: gpu.alloc((n_slots * hp.n_vocab) as u64 * 4, Mem::Readback)?,
-            cpu_x: gpu.alloc((e * 4) as u64, Mem::Readback)?,
-            cpu_y: gpu.alloc((e * 4) as u64, Mem::Host)?,
+            cpu_x: gpu.alloc((crate::cpu::MAX_TOKENS * e * 4) as u64, Mem::Readback)?,
+            cpu_y: gpu.alloc((crate::cpu::MAX_TOKENS * e * 4) as u64, Mem::Host)?,
             qg: f(&mut ld, nb * if hp.attn_gate { 2 * qw } else { 1 })?,
             agate: f(&mut ld, nb * if hp.attn_gate { qw } else { 1 })?,
             dqkv: f(&mut ld, nb * cd)?,
@@ -957,7 +963,7 @@ impl Model {
             fence_par,
             history: Vec::new(),
             n_slots,
-            slot_len,
+            bases: vec![0; n_slots],
             side: vec![Vec::new(); n_slots - 1],
             prefix_cache: PrefixCache::default(),
             zeros,
@@ -985,23 +991,56 @@ impl Model {
 
     /// First cache position of slot `s`.
     pub fn slot_base(&self, s: usize) -> usize {
-        if s == 0 { 0 } else { self.n_ctx - s * self.slot_len }
+        self.bases[s]
     }
 
-    /// Positions slot `s` may hold. Slot 0's run into the side slots: the
-    /// caller keeps it below the ones in use.
-    pub fn slot_cap(&self, s: usize) -> usize {
-        if s == 0 { self.n_ctx } else { self.slot_len }
+    /// Tokens slot `s` may hold.
+    pub fn slot_room(&self, s: usize) -> usize {
+        self.n_ctx - self.bases[s]
     }
 
-    /// Slot 0 wrote cache positions below `end`: side slots it ran into lose
-    /// what they held.
-    fn clobber(&mut self, end: usize) {
-        for s in 1..self.n_slots {
-            if self.slot_base(s) < end && !self.side[s - 1].is_empty() {
-                self.truncate_slot(s, 0);
-            }
+    /// The tokens other slots hold in cache positions `lo..hi`: (slot, how
+    /// many of its tokens stay).
+    fn overlaps(&self, s: usize, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+        (0..self.n_slots)
+            .filter(|&t| t != s)
+            .filter_map(|t| {
+                let (b, n) = (self.bases[t], self.slot_history(t).len());
+                (n > 0 && b < hi && lo < b + n).then(|| (t, lo.saturating_sub(b)))
+            })
+            .collect()
+    }
+
+    /// Slot `s` wrote cache positions `lo..hi`: other slots holding any of
+    /// them lose them.
+    fn clobber(&mut self, s: usize, lo: usize, hi: usize) {
+        for (t, keep) in self.overlaps(s, lo, hi) {
+            self.truncate_slot(t, keep);
         }
+    }
+
+    /// Give slot `s` cache positions `base..end` (base a multiple of 64; 0 for
+    /// slot 0) for a new sequence. Its own tokens stay if it is already
+    /// there; other slots' tokens in that range are dropped, long ones saved
+    /// to the prefix cache first. The caller keeps running sequences out of
+    /// the range.
+    pub fn place_slot(&mut self, s: usize, base: usize, end: usize) -> Result<()> {
+        ensure!(base % 64 == 0 && (s > 0 || base == 0) && base < end && end <= self.n_ctx, "bad placement {base}..{end} of slot {s}");
+        let save = |m: &Self, t: usize, keep: usize| m.prefix_cache.budget > 0 && m.slot_history(t).len() - keep >= SNAPSHOT_MIN;
+        if self.bases[s] != base {
+            if save(self, s, 0) {
+                self.save_snapshot(s)?;
+            }
+            self.truncate_slot(s, 0);
+            self.bases[s] = base;
+        }
+        for (t, keep) in self.overlaps(s, base, end) {
+            if save(self, t, keep) {
+                self.save_snapshot(t)?;
+            }
+            self.truncate_slot(t, keep);
+        }
+        Ok(())
     }
 
     /// Forget cached tokens past `n`; returns how many remain cached. A hybrid
@@ -1033,23 +1072,19 @@ impl Model {
         self.reuse_slot(0, tokens, limit)
     }
 
+    /// How many of `tokens` (at most `limit`) slot `s` already holds.
+    pub fn live_prefix(&self, s: usize, tokens: &[u32], limit: usize) -> usize {
+        let h = self.slot_history(s);
+        let live = common(h, tokens).min(limit);
+        // the recurrent state holds the whole history or nothing
+        if self.hp.ssm.is_some() && live < h.len() { 0 } else { live }
+    }
+
     /// `reuse` for sequence slot `s`; snapshots move between slots.
     pub fn reuse_slot(&mut self, s: usize, tokens: &[u32], limit: usize) -> Result<usize> {
-        let base = self.slot_base(s);
-        if s > 0 && self.history.len() > base {
-            // slot 0 (idle: the caller keeps a running one below) held tokens
-            // in this slot's positions
-            if self.prefix_cache.budget > 0 && self.history.len() - base >= SNAPSHOT_MIN {
-                self.save_snapshot(0)?;
-            }
-            self.truncate_slot(0, base);
-        }
-        let limit = limit.min(self.slot_cap(s));
+        let limit = limit.min(self.slot_room(s));
         let ssm = self.hp.ssm.is_some();
-        let mut live = common(self.slot_history(s), tokens).min(limit);
-        if ssm && live < self.slot_history(s).len() {
-            live = 0; // the recurrent state holds the whole history or nothing
-        }
+        let live = self.live_prefix(s, tokens, limit);
         if self.prefix_cache.budget == 0 {
             return Ok(self.truncate_slot(s, live));
         }
@@ -1187,9 +1222,7 @@ impl Model {
         pc.restores += 1;
         pc.restored_tokens += n;
         *self.slot_history_mut(s) = tokens;
-        if s == 0 {
-            self.clobber(n);
-        }
+        self.clobber(s, base, base + n);
         Ok(())
     }
 
@@ -1255,14 +1288,16 @@ impl Model {
 
     /// Evaluate `prompt` past its first `cached` tokens in slot `s` and return
     /// the logits after it. A hybrid model's recurrent state cannot be rolled
-    /// back, so before the last token it saves a snapshot, where the same
-    /// prompt (or a longer one) can start from next time.
+    /// back, so at the last chunk boundary before the last token it saves a
+    /// snapshot, where the same prompt (or a longer one) can start from next
+    /// time. The chunks are the same as without it, so it costs only the copy.
     pub fn eval_prompt(&mut self, s: usize, prompt: &[u32], cached: usize) -> Result<Vec<f32>> {
         let n = prompt.len();
-        if self.hp.ssm.is_some() && self.prefix_cache.budget > 0 && n >= cached + 1 + HYBRID_SNAPSHOT_MIN {
-            self.eval_slot(s, &prompt[cached..n - 1])?;
+        let at = cached + (n.saturating_sub(cached + 1)) / N_BATCH * N_BATCH;
+        if self.hp.ssm.is_some() && self.prefix_cache.budget > 0 && at >= cached + HYBRID_SNAPSHOT_MIN {
+            self.eval_slot(s, &prompt[cached..at])?;
             self.save_snapshot(s)?;
-            return self.eval_slot(s, &prompt[n - 1..]);
+            return self.eval_slot(s, &prompt[at..]);
         }
         self.eval_slot(s, &prompt[cached..])
     }
@@ -1274,8 +1309,8 @@ impl Model {
         }
         ensure!(!tokens.is_empty(), "no tokens to evaluate");
         let past = self.side[s - 1].len();
-        if past + tokens.len() > self.slot_len {
-            bail!("slot full: {past} + {} tokens > {}", tokens.len(), self.slot_len);
+        if past + tokens.len() > self.slot_room(s) {
+            bail!("slot full: {past} + {} tokens > {}", tokens.len(), self.slot_room(s));
         }
         let base = self.slot_base(s);
         let n_chunks = tokens.chunks(N_BATCH).len();
@@ -1285,6 +1320,7 @@ impl Model {
             let gaps = vec![[0, base as u32, u32::MAX, 0]; chunk.len()];
             self.eval_core(chunk, base + p, &gaps, &[s as u32], chunk.len(), p + chunk.len(), (i + 1 == n_chunks) as usize, &[])?;
             self.side[s - 1].extend_from_slice(chunk);
+            self.clobber(s, base + p, base + p + chunk.len());
         }
         let (raw, scale) = self.step_logits(1);
         Ok(raw.iter().map(|&l| l * scale).collect())
@@ -1300,7 +1336,7 @@ impl Model {
         for (t, &(s, _)) in items.iter().enumerate() {
             ensure!(s < self.n_slots && !items[..t].iter().any(|x| x.0 == s), "bad or repeated slot {s}");
             let p = self.slot_history(s).len();
-            ensure!(p < self.slot_cap(s), "slot {s} is full");
+            ensure!(p < self.slot_room(s), "slot {s} is full");
             let base = self.slot_base(s);
             // Logical positions 0..=p sit at cache base..=base+p. With pos0 = 0
             // the second gap only sets the causal count, pos0 + t + 1 - base -
@@ -1312,10 +1348,10 @@ impl Model {
         let tokens: Vec<u32> = items.iter().map(|x| x.1).collect();
         self.eval_core(&tokens, 0, &gaps, &seqs, 1, visible, n, &[])?;
         for &(s, tok) in items {
+            let at = self.slot_base(s) + self.slot_history(s).len();
             self.slot_history_mut(s).push(tok);
+            self.clobber(s, at, at + 1);
         }
-        let end = self.history.len();
-        self.clobber(end);
         Ok(())
     }
 
@@ -1675,7 +1711,7 @@ impl Model {
         let n = tokens.len();
         self.eval_core(tokens, pos0, gaps, &[0], n, pos0 + n, want_logits as usize, rows)?;
         self.history.extend_from_slice(tokens);
-        self.clobber(pos0 + n);
+        self.clobber(0, pos0, pos0 + n);
         Ok(())
     }
 
@@ -1813,15 +1849,16 @@ impl Model {
             }
 
             let ffn_out = match &l.cpu {
-                Some(cpu) if n == 1 => {
+                Some(cpu) if n == 1 || (tps == 1 && n <= CPU_DECODE_MAX) => {
                     // hand the normed activations to the CPU, then compute the
                     // GPU's share alongside the CPU's and add both partials
-                    r.copy(s.hn.all(), s.cpu_x.all(), (e * 4) as u64);
+                    // (a single token, or one per stream of a decode step)
+                    r.copy(s.hn.all(), s.cpu_x.all(), (n * e * 4) as u64);
                     let n_gpu = if self.profile.is_some() {
                         // profiled: one segment at a time, so kernel times stay exact
                         end_segment(r, self.fence, &mut self.timing, &mut self.profile)?;
                         let mut rp = begin_segment(&self.gpu, self.cb_par, prof_qp, None)?;
-                        let k = self.gated_into(&mut rp, &l.ffn, 1, s.part.all());
+                        let k = self.gated_into(&mut rp, &l.ffn, n, s.part.all());
                         end_segment(rp, self.fence_par, &mut self.timing, &mut self.profile)?;
                         k
                     } else {
@@ -1830,7 +1867,7 @@ impl Model {
                         // while the CPU computes
                         let span = self.timing.span_par;
                         let mut rp = begin_segment(&self.gpu, self.cb_par, None, span)?;
-                        let k = self.gated_into(&mut rp, &l.ffn, 1, s.part.all());
+                        let k = self.gated_into(&mut rp, &l.ffn, n, s.part.all());
                         if let Some(qp) = span {
                             unsafe { self.gpu.device.cmd_write_timestamp(self.cb_par, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 1) };
                         }
@@ -1839,10 +1876,10 @@ impl Model {
                         k
                     };
                     let t_cpu = std::time::Instant::now();
-                    let x = unsafe { std::slice::from_raw_parts(s.cpu_x.ptr as *const f32, e) };
-                    let mut y = vec![0f32; e];
-                    cpu_ffn(cpu, hp.ffn, x, &mut y);
-                    unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), s.cpu_y.ptr as *mut f32, e) };
+                    let x = unsafe { std::slice::from_raw_parts(s.cpu_x.ptr as *const f32, n * e) };
+                    let mut y = vec![0f32; n * e];
+                    cpu_ffn(cpu, hp.ffn, n, x, &mut y);
+                    unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), s.cpu_y.ptr as *mut f32, n * e) };
                     self.timing.cpu_ffn += t_cpu.elapsed();
                     if self.profile.is_none() {
                         let t_wait = std::time::Instant::now();
@@ -1854,7 +1891,7 @@ impl Model {
                         }
                     }
                     r = begin_segment(&self.gpu, self.cb, prof_qp, self.timing.span)?;
-                    r.copy(s.cpu_y.all(), s.part.at((n_gpu * e * 4) as u64), (e * 4) as u64);
+                    r.copy(s.cpu_y.all(), s.part.at((n_gpu * n * e * 4) as u64), (n * e * 4) as u64);
                     (s.part.all(), n_gpu + 1)
                 }
                 Some(cpu) => {
@@ -2225,7 +2262,7 @@ impl Model {
             let mut y = unsafe { std::slice::from_raw_parts(y_out.ptr as *const f32, n * e) }.to_vec();
             if !both_on_gpu {
                 let mut c = vec![0f32; e];
-                cpu_ffn(cpu, self.hp.ffn, &x[..e], &mut c);
+                cpu_ffn(cpu, self.hp.ffn, 1, &x[..e], &mut c);
                 y.iter_mut().zip(&c).for_each(|(a, b)| *a += b);
             }
             Ok(y)
@@ -2287,6 +2324,23 @@ impl Model {
                 packed.len() as f64 / secs * 1e-9
             );
             worst = worst.max(if rel.is_nan() { f32::INFINITY } else { rel });
+            // several tokens at once (batched decode): each must match its matvec
+            let mut times = Vec::new();
+            for nt in [2, 4, 8] {
+                let xs: Vec<f32> = (0..nt * m.cols).map(|i| (i as f32 * 0.7391 + (i / m.cols) as f32).sin()).collect();
+                let mut ys = vec![0f32; nt * m.rows];
+                crate::cpu::matmat(m.fmt, &packed, m.rows, m.cols, nt, &xs, &mut ys); // warm
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps {
+                    crate::cpu::matmat(m.fmt, &packed, m.rows, m.cols, nt, &xs, &mut ys);
+                }
+                times.push(format!("x{nt} {:.0} us", t0.elapsed().as_secs_f64() / reps as f64 * 1e6));
+                for k in 0..nt {
+                    crate::cpu::matvec(m.fmt, &packed, m.rows, m.cols, &xs[k * m.cols..(k + 1) * m.cols], &mut y);
+                    ensure!(y == ys[k * m.rows..(k + 1) * m.rows], "cpu matmat of {} differs from matvec for token {k} of {nt}", m.name);
+                }
+            }
+            println!("    tokens at once: {} (each identical to one alone)", times.join(", "));
         }
         Ok(worst)
     }
