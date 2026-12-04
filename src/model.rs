@@ -121,7 +121,8 @@ struct Kernels {
     addnorm: Kernel,
     elt: Kernel,
     store: Kernel,
-    flash: Kernel,
+    /// (waves per GQA group, kernel) for each divisor of the group size
+    flash: Vec<(usize, Kernel)>,
     flash_combine: Kernel,
     /// hybrid models only: causal conv, delta rule, query/gate split
     conv: Option<Kernel>,
@@ -448,14 +449,23 @@ fn cpu_ffn(ffn: &FeedForward, kind: Ffn, x: &[f32], out: &mut [f32]) {
     crate::cpu::matvec(down.fmt, down.host_bytes(), down.rows, down.cols, &g, out);
 }
 
-/// Position splits for flash attention: enough waves to cover the CUs, but
-/// no split shorter than two 64-position tiles. The partials buffers hold
-/// MAX_ATTN_SLICES splits of a full batch, so fewer tokens may use more splits
-/// (models with few KV heads need them at long context).
-fn attn_splits(visible: usize, n_kv: usize, n_tok: usize) -> usize {
+/// Flash attention work split for one layer: (waves per GQA group, position
+/// splits). Decode is latency bound, not bandwidth bound: a wave walks its
+/// positions in series, so short contexts want many short splits and each
+/// query head in its own wave (the group's K/V rows are re-read from L2, not
+/// VRAM). The group is split only while the grid is under-filled, which is
+/// decode and small batches; prefill already has waves to spare and splitting
+/// its groups costs more than it gains.
+/// Splits: enough waves to cover the CUs, none shorter than 32 positions. The
+/// partials buffers hold MAX_ATTN_SLICES splits of a full batch, so fewer
+/// tokens may use more splits (models with few KV heads need them at long
+/// context).
+fn attn_splits(visible: usize, n_kv: usize, group: usize, n_tok: usize) -> (usize, usize) {
     const WAVES: usize = 128; // measured: 32 and 64 starve long contexts, 256+ is no better
+    const MIN_LEN: usize = 32; // measured: 128 and 64 leave short contexts latency bound
+    let gs = (1..=group).rev().find(|&g| group % g == 0 && n_kv * g * n_tok <= WAVES).unwrap_or(1);
     let cap = (MAX_ATTN_SLICES * N_BATCH / n_tok).min(64);
-    WAVES.div_ceil(n_kv * n_tok).min(visible.div_ceil(128)).clamp(1, cap)
+    (gs, WAVES.div_ceil(n_kv * gs * n_tok).min(visible.div_ceil(MIN_LEN)).clamp(1, cap))
 }
 
 impl Model {
@@ -472,7 +482,6 @@ impl Model {
         ensure!(n_experts <= 64, "more than 64 experts");
 
         let gpu = Gpu::new()?;
-        let spec_a = [(nh / nkv) as u32, hd as u32];
         let mm = |fmt: Fmt| -> Result<Vec<Kernel>> {
             WIDTHS
                 .iter()
@@ -516,7 +525,10 @@ impl Model {
             addnorm: gpu.kernel("add_norm", spv!("addnorm"), 5, &[])?,
             elt: gpu.kernel("elementwise", spv!("elt"), 3, &[])?,
             store: gpu.kernel("rope_kv_store", spv!("store"), 3, &[])?,
-            flash: gpu.kernel("flash_attn", spv!("flash"), 6, &spec_a)?,
+            flash: (1..=nh / nkv)
+                .filter(|gs| (nh / nkv) % gs == 0)
+                .map(|gs| Ok((gs, gpu.kernel("flash_attn", spv!("flash"), 6, &[(nh / nkv / gs) as u32, hd as u32, gs as u32])?)))
+                .collect::<Result<_>>()?,
             flash_combine: gpu.kernel("flash_combine", spv!("flash_combine"), 3, &[hd as u32])?,
             conv: optional(hp.ssm.is_some(), "conv", spv!("conv"), 3, &[hp.ssm.map_or(4, |m| m.conv_k as u32)])?,
             delta: optional(hp.ssm.is_some(), "delta_rule", spv!("delta"), 9, &[])?,
@@ -1326,7 +1338,8 @@ impl Model {
             let (table, window) = hp.layer(il);
             let window_u = window.map_or(u32::MAX, |w| w as u32);
             let visible = window.map_or(n_total, |w| n_total.min(w + n));
-            let att_slices = attn_splits(visible, nkv, n);
+            let (fa_gs, att_slices) = attn_splits(visible, nkv, nh / nkv, n);
+            let flash_k = &self.k.flash.iter().find(|(g, _)| *g == fa_gs).expect("flash kernel").1;
 
             if !hn_ready {
                 self.norm(&mut r, &s.h, &l.attn_norm.w, l.attn_norm.bias.as_ref(), &s.hn, e, 0, n);
@@ -1371,10 +1384,10 @@ impl Model {
                 r.barrier();
                 let dst = if att_slices == 1 { &s.ao } else { &s.part };
                 r.dispatch(
-                    &self.k.flash,
+                    flash_k,
                     &[s.q.all(), aw.kc.all(), aw.vc.all(), dst.all(), s.attn_ml.all(), s.gap.all()],
                     &[nh as u32, pos0 as u32, cap, att_slices as u32, n as u32, window_u, hp.attn_scale.to_bits()],
-                    [att_slices as u32, nkv as u32, n as u32],
+                    [att_slices as u32, (nkv * fa_gs) as u32, n as u32],
                 );
                 r.barrier();
                 if att_slices > 1 {

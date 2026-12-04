@@ -12,19 +12,29 @@ void main() {
     uint h = gl_WorkGroupID.x;
     uint t = gl_WorkGroupID.y;
     uint lane = gl_LocalInvocationID.x;
+    // splits in batches of U, loads first (one split per step is latency
+    // bound); past the end, indices clamp to the last split with weight 0
+    const uint U = 4;
     float mx = -3.4e38;
     for (uint s = 0; s < n_splits; s++) mx = max(mx, ml[(s * n_tok + t) * n_head + h].x);
     float sum = 0.0;
     vec2 acc[PPL];
     for (uint c = 0; c < PPL; c++) acc[c] = vec2(0.0);
-    for (uint s = 0; s < n_splits; s++) {
-        uint slot = (s * n_tok + t) * n_head + h;
-        vec2 e = ml[slot];
-        float w = exp(e.x - mx); // empty splits carry -1e30 and l = 0
-        sum += w * e.y;
-        for (uint c = 0; c < PPL; c++) {
-            uint pair = lane + 64u * c;
-            if (pair < HD / 2u) acc[c] += w * o_in[slot * (HD / 2u) + pair];
+    for (uint s0 = 0; s0 < n_splits; s0 += U) {
+        vec2 e[U];
+        vec2 x[U][PPL];
+        for (uint u = 0; u < U; u++) {
+            uint slot = (min(s0 + u, n_splits - 1u) * n_tok + t) * n_head + h;
+            e[u] = ml[slot];
+            for (uint c = 0; c < PPL; c++) {
+                uint pair = min(lane + 64u * c, HD / 2u - 1u);
+                x[u][c] = o_in[slot * (HD / 2u) + pair];
+            }
+        }
+        for (uint u = 0; u < U; u++) {
+            float w = s0 + u < n_splits ? exp(e[u].x - mx) : 0.0; // empty splits carry -1e30 and l = 0
+            sum += w * e[u].y;
+            for (uint c = 0; c < PPL; c++) acc[c] += w * x[u][c];
         }
     }
     float inv = 1.0 / sum;
