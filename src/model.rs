@@ -1264,6 +1264,24 @@ impl Model {
             .collect()
     }
 
+    /// Logits of an output-normed hidden state from `eval_hidden`, through the
+    /// same single-token output matmul that `eval` uses. The context is unchanged.
+    pub fn project(&mut self, hidden: &[f32]) -> Result<Vec<f32>> {
+        let e = self.hp.n_embd;
+        ensure!(hidden.len() == e, "hidden state has {} values, the model {e}", hidden.len());
+        unsafe { std::ptr::copy_nonoverlapping(hidden.as_ptr(), self.s.embd_in.ptr as *mut f32, e) };
+        let s = &self.s;
+        let prof_qp = self.profile.as_ref().map(|p| p.0);
+        let mut r = begin_segment(&self.gpu, self.cb, prof_qp, self.timing.span)?;
+        r.copy(s.embd_in.all(), s.hn.all(), (e * 4) as u64);
+        self.matmuls(&mut r, &[(&self.output, s.hn.all(), &s.logits)], 1);
+        r.copy(s.logits.all(), s.readback.all(), (self.hp.n_vocab * 4) as u64);
+        end_segment(r, self.fence, &mut self.timing, &mut self.profile)?;
+        let scale = 1.0 / self.hp.logit_scale;
+        let ptr = self.s.readback.ptr as *const f32;
+        Ok(unsafe { std::slice::from_raw_parts(ptr, self.hp.n_vocab) }.iter().map(|&l| l * scale).collect())
+    }
+
     /// `gaps`: per token two (start, length) ranges of cache positions that
     /// attention skips, the second's start counted after the first; empty for none.
     fn write_inputs(&self, tokens: &[u32], gaps: &[[u32; 4]]) -> Result<()> {
