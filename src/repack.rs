@@ -11,7 +11,7 @@ use half::f16;
 pub const TILE: usize = 64;
 pub const BLOCK: usize = 256;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Fmt {
     Q4K = 0,
     Q6K = 1,

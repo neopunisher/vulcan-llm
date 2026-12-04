@@ -25,7 +25,7 @@ A model argument is a GGUF path or part of a file name in `$VULCAN_MODELS`
 | `run <model> [prompt]` | one answer, or a chat when no prompt is given (`--raw`, `--temp`, `-n`, `--seed`) |
 | `serve <model>` | HTTP API (default `127.0.0.1:11434`, `--addr`): Ollama-style `/api/generate`, `/api/chat`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, and OpenAI-style `/v1/chat/completions` (streamed or not), `/v1/models`, `/health` as llama-server serves them. `<model>` loads at start under `--alias`; every other GGUF in its folder (or `$VULCAN_MODELS`) is listed by lower-case file name and swapped in when a request names it, one resident at a time |
 | `bench <model>` | prompt and generation speed (`--profile` for GPU time per kernel) |
-| `matbench <model>` | single-token matmul bandwidth per matrix and slice count |
+| `matbench <model>` | single-token matmul bandwidth per matrix and slice count (`--batch`: the 32-token prompt kernel, in GFLOPS) |
 | `selftest <model>` | GPU matrix kernels against a CPU reference decoder |
 | `tokenize <model> <text>` | token ids |
 
@@ -108,8 +108,8 @@ vulcan: `vulcan bench <model> -p 512 -n 128`. llama.cpp: its Vulkan backend
 | | prompt | generation |
 |---|---:|---:|
 | llama.cpp (Vulkan) | 278 tok/s | 41.3 tok/s |
-| vulcan | 311 tok/s | 52.5 tok/s |
-| | +12% | **+27%** |
+| vulcan | 367 tok/s | 52.5 tok/s |
+| | **+32%** | **+27%** |
 
 Two vulcan runs agreed within 0.5%, three llama.cpp runs within 1.5%. The
 llama.cpp build is old, so a current one may close part of the gap. Generation
@@ -143,6 +143,10 @@ Anything else is rejected at load time with the reason.
 - **Single token and batch kernels.** Generation is limited by memory bandwidth;
   prompt processing is limited by arithmetic, so up to 32 tokens share each
   weight read. Narrow matrices are cut into column slices to keep all 28 CUs busy.
+  The batch kernel (`shaders/matmul_batch.comp`) is one `v_mac_f32` per weight
+  and token with the activation in an SGPR; it is bound by the latency of those
+  scalar loads, so it is specialised on the column count (offsets become
+  immediates, freeing SGPRs for loads in flight) and stays at 64 VGPRs.
 - **Mixture of experts** is routed on the GPU. A prompt batch groups tokens by
   expert so each expert's weights are read once per group.
 - **KV cache** is f16 in VRAM, laid out per attention kernel.

@@ -13,6 +13,19 @@ vec4 bytes4(uint v) {
 
 // Dequantize 32 weights once (w = byte * scale + offset). `lo`/`hi` hold
 // weights 0..15 / 16..31, one per byte.
+#ifdef EMIT16
+// Two halves of 16 weights, each consumed before the next is dequantized:
+// fewer live registers, so more waves per SIMD to hide activation loads.
+#define DOT32(lo, hi, sl, ol, sh_, oh, col) { \
+    uvec4 l_ = lo, h_ = hi; \
+    { vec4 a0 = bytes4(l_.x) * sl + ol, a1 = bytes4(l_.y) * sl + ol; \
+      vec4 a2 = bytes4(l_.z) * sl + ol, a3 = bytes4(l_.w) * sl + ol; \
+      EMIT16(col, a0, a1, a2, a3) } \
+    { vec4 a4 = bytes4(h_.x) * sh_ + oh, a5 = bytes4(h_.y) * sh_ + oh; \
+      vec4 a6 = bytes4(h_.z) * sh_ + oh, a7 = bytes4(h_.w) * sh_ + oh; \
+      EMIT16(col + 4u, a4, a5, a6, a7) } \
+}
+#else
 #define DOT32(lo, hi, sl, ol, sh_, oh, col) { \
     uvec4 l_ = lo, h_ = hi; \
     vec4 a0 = bytes4(l_.x) * sl + ol, a1 = bytes4(l_.y) * sl + ol; \
@@ -21,6 +34,7 @@ vec4 bytes4(uint v) {
     vec4 a6 = bytes4(h_.z) * sh_ + oh, a7 = bytes4(h_.w) * sh_ + oh; \
     EMIT(col, a0, a1, a2, a3, a4, a5, a6, a7) \
 }
+#endif
 
 uint record_size() { return FMT == 1u ? 14u : (FMT == 3u ? 17u : 9u); }
 
