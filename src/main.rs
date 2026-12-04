@@ -3,6 +3,7 @@ mod cpu;
 mod decide;
 mod engine;
 mod gguf;
+mod golden;
 mod kev;
 mod lfm2;
 mod model;
@@ -150,6 +151,37 @@ enum Cmd {
         /// tokens of the file to evaluate
         #[arg(short, default_value_t = 512)]
         n: usize,
+    },
+    /// Golden logits: record (--write) or check (--check) the top-k logits of a
+    /// fixed teacher-forced token sequence, half batched prefill, half 1-token decode
+    Golden {
+        #[command(flatten)]
+        m: ModelArgs,
+        /// Write a new golden file
+        #[arg(long, conflicts_with = "check", required_unless_present = "check")]
+        write: Option<PathBuf>,
+        /// Check against a golden file; fails on a logit or top-1 mismatch
+        #[arg(long)]
+        check: Option<PathBuf>,
+        /// Text to tokenize (--write only)
+        #[arg(long, default_value = "tests/golden/passage.txt")]
+        text: PathBuf,
+        /// Tokens to evaluate (--write only)
+        #[arg(short, default_value_t = 256)]
+        n: usize,
+        /// Leading tokens evaluated as one batched prefill, the rest one at a time
+        /// [default: 140; with --check, the file's: another split compares batch and decode kernels]
+        #[arg(long)]
+        prefill: Option<usize>,
+        /// Logits kept per position (--write only)
+        #[arg(long, default_value_t = 8)]
+        top_k: usize,
+        /// Largest allowed |Δlogit|: stored by --write, overrides the file's with --check
+        #[arg(long)]
+        tol: Option<f32>,
+        /// Free-form provenance stored in the file, e.g. the commit (--write only)
+        #[arg(long, default_value = "")]
+        source: String,
     },
     /// Qwen3.5 reference decoder on the CPU: top, gen
     #[command(hide = true)]
@@ -405,6 +437,11 @@ fn main() -> Result<()> {
         Cmd::Qwen35 { args } => qwen35::cli(&args),
         Cmd::Requant { input, output } => requant::requant(&input, &output),
         Cmd::KvCmp { m, file, n } => kv_cmp(m, &file, n),
+        Cmd::Golden { m, write, check, text, n, prefill, top_k, tol, source } => match (write, check) {
+            (Some(out), _) => golden::write(&m, &out, &text, n, prefill.unwrap_or(140), top_k, tol.unwrap_or(golden::DEFAULT_TOL), &source),
+            (None, Some(file)) => golden::check(&m, &file, tol, prefill),
+            (None, None) => unreachable!("clap requires --write or --check"),
+        },
         Cmd::Tokenize { model, text } => {
             let tok = Tokenizer::from_gguf(&gguf::Gguf::open(&resolve(&model)?)?)?;
             println!("{:?}", tok.prompt(&text)?);
