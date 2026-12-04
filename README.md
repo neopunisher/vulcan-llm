@@ -33,11 +33,16 @@ A model argument is a GGUF path or part of a file name in `$VULCAN_MODELS`
 `--prefix-cache` sets the system RAM (MiB, default 512, 0 = off) for saved
 KV-cache prefixes (see Design).
 
-When a model does not fit in VRAM (Llama 3.1 8B, DeepSeek-R1 7B), the FFN
-weights of the last layers go to system RAM and the CPU computes them during
-generation (AVX2, all cores, `src/cpu.rs`); DDR4 gives the CPU ~30 GB/s where
-the GPU gets ~10 GB/s over PCIe. Prompt batches still run those layers on the
-GPU, reading the same copy. `--gpu-only` turns this off.
+When a model does not fit in VRAM (Llama 3.1 8B, DeepSeek-R1 7B), a share of
+every layer's FFN (the last hidden units: rows of gate and up, the matching
+columns of down) goes to system RAM, and during generation the CPU computes
+that share (AVX2, all cores, `src/cpu.rs`) while the GPU computes the rest of
+the same layer; the two partial sums are added on the GPU. DDR4 gives the CPU
+~30 GB/s where the GPU gets ~10 GB/s over PCIe, and splitting every layer
+hides the GPU's FFN time under the CPU's instead of running them back to back.
+Prompt batches run both shares on the GPU, reading the same copy.
+`--gpu-only` turns this off. Weights also use the 256 MiB host-visible window
+of VRAM, a separate heap that RADV reports beside the main one.
 
 ## Status (`/.well-known/llm-upstream-status`)
 

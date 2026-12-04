@@ -180,7 +180,7 @@ fn load(a: &ModelArgs) -> Result<Engine> {
         model.vram_bytes >> 20,
         model.host_bytes >> 20,
         if model.cpu_layers > 0 {
-            format!(" + {} MiB on the CPU (FFN of the last {} layers)", model.cpu_bytes >> 20, model.cpu_layers)
+            format!(" + {} MiB on the CPU (a share of the FFN of {} layers)", model.cpu_bytes >> 20, model.cpu_layers)
         } else {
             String::new()
         },
@@ -291,10 +291,11 @@ fn bench(mut e: Engine, n_prompt: usize, n_gen: usize, profile: bool) -> Result<
         let tm = &e.model.timing;
         let per = |d: std::time::Duration| d.as_secs_f64() * 1e3 / n_gen as f64;
         println!(
-            "per token: wall {:.2} ms = gpu busy {:.2} + cpu ffn {:.2} + cpu inputs {:.2} + record {:.2} + submit/wait gap {:.2} + logits copy {:.2} + sampling {:.2} ms",
+            "per token: wall {:.2} ms = gpu busy {:.2} + cpu ffn {:.2} (gpu ffn share {:.2} alongside) + cpu inputs {:.2} + record {:.2} + submit/wait gap {:.2} + logits copy {:.2} + sampling {:.2} ms",
             tg * 1e3 / n_gen as f64,
             tm.gpu_ms / tm.submits.max(1) as f64,
             per(tm.cpu_ffn),
+            tm.gpu_par_ms / tm.submits.max(1) as f64,
             per(tm.inputs),
             per(tm.record),
             per(tm.wait) - tm.gpu_ms / tm.submits.max(1) as f64,
