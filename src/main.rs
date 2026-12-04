@@ -132,9 +132,12 @@ enum Cmd {
     Matbench {
         #[command(flatten)]
         m: ModelArgs,
-        /// Time the batched (prefill) kernel instead, at N_BATCH tokens
+        /// Time the batched (prefill) kernel instead
         #[arg(long)]
         batch: bool,
+        /// Tokens per batch for --batch
+        #[arg(long, default_value_t = model::N_BATCH)]
+        nt: usize,
     },
     /// Rewrite a GGUF with its 2-D Q4_K / Q6_K / Q4_0 matrices as Q8_0 (for testing the Q8_0 kernel)
     Requant { input: PathBuf, output: PathBuf },
@@ -440,9 +443,9 @@ fn main() -> Result<()> {
             println!("selftest passed (worst relative error {worst:.2e})");
             Ok(())
         }
-        Cmd::Matbench { m, batch } => {
+        Cmd::Matbench { m, batch, nt } => {
             let mut e = load(&m)?;
-            if batch { e.model.matbench_batch() } else { e.model.matbench() }
+            if batch { e.model.matbench_batch(nt) } else { e.model.matbench() }
         }
         Cmd::CompileMatmuls => model::compile_matmuls(),
         Cmd::Top { m, text, k } => {
