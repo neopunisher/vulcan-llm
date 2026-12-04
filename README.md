@@ -29,6 +29,7 @@ A model argument is a GGUF path or part of a file name in `$VULCAN_MODELS`
 | `selftest <model>` | GPU matrix kernels against a CPU reference decoder |
 | `tokenize <model> <text>` | token ids |
 | `kv-cmp <model> <file>` | next-token agreement, KL and perplexity of the 8-bit KV cache against f16, teacher-forced over a text file (`-n` tokens) |
+| `golden <model> --write/--check <file>` | numeric regression check of the forward pass (see Golden logits) |
 
 `-c` sets the context length (default 2048). `--vram-limit` caps VRAM use.
 `--prefix-cache` sets the system RAM (MiB, default 512, 0 = off) for saved
@@ -151,6 +152,60 @@ lock and start `llama-server` first, then the testbed, when done.
 Qwen2.5 0.5B does not load: its 896-wide matrices are not a multiple of the
 256-column blocks the kernels use. Llama 3.2 1B (117 tok/s generation, 965
 prompt) was faster than Qwen2.5 1.5B (96 / 706) in either quant.
+
+## Golden logits
+
+A numeric regression check of the whole forward pass. Run it before merging
+a branch that touches a kernel or `src/model.rs`, and after merging two:
+
+```bash
+cargo build --release
+scripts/golden.sh            # one PASS/FAIL line per model, non-zero exit on any failure
+```
+
+It needs the card to itself (stop `llama-server` and the testbed, inside the
+GPU lock). For every `tests/golden/<model>.json` it teacher-forces the first
+256 tokens of `tests/golden/passage.txt`: 140 as one batched prefill (the
+batch kernels), 116 one token at a time (single-token matmuls, the fused QKV
+store, flash-decode splits). A model fails when any of the golden's top-8
+logits at any position moves by more than the tolerance, or the top-1 token
+changes where the golden's top-2 margin is at least the tolerance.
+
+```bash
+vulcan golden <model> --check tests/golden/<model>.json   # one model
+vulcan golden <model> --write tests/golden/<model>.json   # new golden (also --tol, --prefill, -n)
+scripts/golden.sh --write [model...]                      # rewrite all, or add models by GGUF name
+```
+
+Goldens cover Llama 3.2 1B and 3B, Llama 3.1 8B (the CPU share of the FFN),
+Qwen2.5 3B, Qwen3 4B, Phi-3 mini (Q4_0), Gemma 3 4B, Nemotron Mini 4B and
+Granite 3.1 3B (MoE). The tolerance is 0.03 on every model, from measurements
+on this card:
+
+| | max \|Δlogit\| |
+|---|---|
+| repeat run | 0 (bit for bit, all nine, Granite too) |
+| `VULCAN_NO_FUSE_STORE=1` (same math, other order) | 0, Qwen2.5 7.5e-3 |
+| `--check --prefill 1`: decode kernels where the golden has batch ones | 2.3e-3 to 1.9e-2 (Qwen3); Granite 0.35 |
+| bug: norm eps ×10 | 0.50 to 1.9, FAIL (4 of 6 tried); Gemma 3, Qwen2.5 (eps 1e-6) 1.1e-2, pass |
+| bug: a flash-decode split drops one key | 0.12 to 9.3, FAIL (6 of 6 tried) |
+| bug: first RoPE pair rotated by the second's angle | 0.72 to 11, FAIL (9 of 9) |
+| bug: last RoPE pair rotated by the one before's angle | 2.5e-3 to 1.1e-2, pass (Granite fails) |
+
+The last row is a bug that 256 positions barely exercise: the check sees
+only what this sequence does. Granite is the twitchy one: its runs repeat
+exactly, but a change of summation order can flip a near-tied choice of
+experts and move logits by up to 0.35 (it does with the decode kernels in
+place of the batch ones). A Granite-only failure with every dense model
+passing is likely that; look at it, then rewrite its golden if the change is
+intended. `--tol` on `--check` (`GOLDEN_ARGS="--tol 0.5"` for the script)
+overrides the file's tolerance.
+
+Regenerate goldens only on purpose (an intended numeric change, a new model),
+from a commit that passes, and commit them with it; `source` in each file
+records the commit. A full check evaluates for ~35 s in all; loading the nine
+models (13 GB from the USB disk) makes it 4 to 5.5 minutes (230 and 330 s measured), ~30 s for the
+six small ones from the page cache.
 
 ## Speed
 

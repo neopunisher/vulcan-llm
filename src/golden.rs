@@ -16,13 +16,14 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
-/// Default for `--write --tol`. Measured on six models: repeat runs are bit
+/// Default for `--write --tol`. Measured on nine models: repeat runs are bit
 /// for bit identical; equivalent paths with other summation orders move dense
-/// models' logits by up to 1.2e-2 (VULCAN_NO_FUSE_STORE 7.5e-3, the batch
-/// kernels in place of the decode ones 1.2e-2); deliberate bugs (norm eps,
-/// dropped flash-attention key) by 0.08 to 9. Granite MoE is the exception:
-/// a reordered sum can flip a near-tied expert choice and move a logit ~0.35.
-pub const DEFAULT_TOL: f32 = 0.02;
+/// models' logits by up to 1.9e-2 (VULCAN_NO_FUSE_STORE 7.5e-3, the decode
+/// kernels in place of the batch ones 1.9e-2 on Qwen3); deliberate bugs (norm
+/// eps, a dropped flash-attention key, a RoPE angle) by 0.12 to 11. Granite MoE
+/// is the exception: a reordered sum can flip a near-tied expert choice and
+/// move a logit by ~0.35.
+pub const DEFAULT_TOL: f32 = 0.03;
 
 #[derive(Deserialize)]
 struct Golden {
