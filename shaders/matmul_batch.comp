@@ -16,13 +16,14 @@ layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint FMT = 0;
 layout(constant_id = 1) const uint NT = 32; // vectors per dispatch
 layout(constant_id = 2) const uint XS = 0;  // vec4 per input vector (x_stride)
+layout(constant_id = 3) const uint TAIL = 0; // as in matmul.comp; 0 compiles it out
 
 layout(set = 0, binding = 0) readonly restrict buffer W { uvec4 w[]; };
 layout(set = 0, binding = 1) readonly restrict buffer X { vec4 x[]; };
 layout(set = 0, binding = 2) writeonly restrict buffer Y { float y[]; };
 
 layout(push_constant) uniform P {
-    uint n_blocks;  // 256-column blocks per row
+    uint n_blocks;  // full 256-column blocks per row
     uint bps;       // blocks per slice
     uint x_stride;  // vec4 per input vector (== XS)
     uint y_stride;  // rows (floats per output vector)
@@ -55,6 +56,11 @@ void main() {
     for (uint b = b0; b < b1; b++) {
         uint base = (tile * n_blocks + b) * rec * 64u + lane;
         BLOCK_DOT(base, b)
+    }
+    // a partial last block: see matmul.comp
+    if (TAIL != 0u && slice == n_blocks / bps) {
+        uint base = (((y_stride + 63u) / 64u * n_blocks + tile) * rec) * 64u + lane;
+        BLOCK_DOT_N(base, n_blocks, TAIL)
     }
     uint row = tile * 64u + lane;
     if (row >= y_stride) return; // last tile of a matrix that is not a multiple of 64

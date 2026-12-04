@@ -183,6 +183,16 @@ enum Cmd {
         #[arg(long, default_value = "")]
         source: String,
     },
+    /// Next-token log-probabilities after a raw prompt, as JSON (to compare with
+    /// llama-server's `n_probs`)
+    #[command(hide = true)]
+    Top {
+        #[command(flatten)]
+        m: ModelArgs,
+        text: String,
+        #[arg(short, default_value_t = 10)]
+        k: usize,
+    },
     /// Qwen3.5 reference decoder on the CPU: top, gen
     #[command(hide = true)]
     Qwen35 { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
@@ -433,6 +443,21 @@ fn main() -> Result<()> {
             if batch { e.model.matbench_batch() } else { e.model.matbench() }
         }
         Cmd::CompileMatmuls => model::compile_matmuls(),
+        Cmd::Top { m, text, k } => {
+            let mut e = load(&m)?;
+            let tokens = e.tok.prompt(&text)?;
+            let logits = e.model.eval(&tokens)?;
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let lse = max as f64 + logits.iter().map(|&l| ((l - max) as f64).exp()).sum::<f64>().ln();
+            let mut ids: Vec<usize> = (0..logits.len()).collect();
+            ids.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            let top: Vec<_> = ids[..k.min(ids.len())]
+                .iter()
+                .map(|&i| serde_json::json!({"id": i, "logit": logits[i], "logprob": logits[i] as f64 - lse}))
+                .collect();
+            println!("{}", serde_json::json!({"tokens": tokens, "top": top}));
+            Ok(())
+        }
         Cmd::Lfm2 { args } => lfm2::cli(&args),
         Cmd::Qwen35 { args } => qwen35::cli(&args),
         Cmd::Requant { input, output } => requant::requant(&input, &output),
