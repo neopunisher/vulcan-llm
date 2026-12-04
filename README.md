@@ -100,6 +100,58 @@ Not done: the probe weights of cev's adapter (no hidden-state access),
 images and audio, more than 26 options, and the Qwen3.5 / LFM2 decision models
 (`nimble-v3`, `kev`, `d3`, `d1`, ...) that need new architectures.
 
+## Small-model testbed
+
+Four independent copies of Llama 3.2 1B Instruct (Q4_K_M, quantized from the
+f16 GGUF with llama.cpp's `llama-quantize`), each its own `vulcan serve`
+process with its own KV cache and prefix cache, for cache-invalidation
+experiments. `scripts/testbed.sh` starts them and
+`scripts/vulcan-testbed.service` runs it under systemd --user:
+
+| Copy | Address |
+|---|---|
+| 1 | `http://127.0.0.1:18101` |
+| 2 | `http://127.0.0.1:18102` |
+| 3 | `http://127.0.0.1:18103` |
+| 4 | `http://127.0.0.1:18104` |
+
+Each serves the full API above (alias `small`): `/v1/chat/completions`,
+`/api/generate`, `/api/ps`, `/health`, and so on. The usage block's
+`prompt_tokens_details.cached_tokens` says how much of a prompt came from
+the cache.
+
+```bash
+curl -s 127.0.0.1:18101/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Say hi."}],"max_tokens":16,"temperature":0}'
+```
+
+```bash
+systemctl --user stop vulcan-testbed.service     # stop all four
+systemctl --user start vulcan-testbed.service    # start (after llama-server, see below)
+journalctl --user -u vulcan-testbed.service -f   # logs
+```
+
+Install: `install -m 755 target/release/vulcan ~/.local/bin/vulcan-testbed`
+and `cp scripts/vulcan-testbed.service ~/.config/systemd/user/`, then
+`systemctl --user daemon-reload`. Environment variables (`TESTBED_MODEL`,
+`TESTBED_PORTS`, `TESTBED_ARGS`, default `-c 2048 --kv q8`, and
+`TESTBED_VRAM`) change the model, ports, serve flags and VRAM per copy.
+
+VRAM: each copy splits what is free when it starts. Beside `llama-server`
+(Llama 3.2 3B at 8192 context, ~2.9 GB) that is ~234 MiB each, so most of
+each copy's weights sit in system RAM and part of its FFN runs on the CPU:
+21 tok/s for one copy alone, 6.6 tok/s each with all four generating. On a
+card to itself, all four fit in VRAM (869 MiB each with f16 KV, 841 MiB with
+q8; a fifth spills). There one copy runs at 125 tok/s, and four at once at
+about 33.7 tok/s each, 134 tok/s combined. They take turns on the GPU and
+each reads its own weights, so combined throughput is only 7% above a single
+copy. Benchmarks that need the whole card stop both services inside the GPU
+lock and start `llama-server` first, then the testbed, when done.
+
+Qwen2.5 0.5B does not load: its 896-wide matrices are not a multiple of the
+256-column blocks the kernels use. Llama 3.2 1B (117 tok/s generation, 965
+prompt) was faster than Qwen2.5 1.5B (96 / 706) in either quant.
+
 ## Speed
 
 Same card (R9 380, RADV), same file (Llama-3.2-3B-Instruct Q4_K_M), one process
@@ -126,6 +178,11 @@ Other numbers, no llama.cpp comparison (it cannot load these):
   the "N/A" baselines are cached (1.25 s before batching), 2.2 s on the first
   call that computes them (4.0 s before). Answers match the unbatched path to
   1e-5. It is prefill-bound: the gain is from evaluating fewer, unpadded tokens.
+- `--kv q8` (8-bit KV cache, one scale per 32 values), from `kv-cmp` over
+  1000 tokens of this README: top-1 agreement with f16 KV 97.9-98.8% and mean
+  KL 0.0002-0.0016 nats on Llama 3.2 1B/3B, Qwen2.5 3B, Qwen3 4B, Phi-3 and
+  Gemma 3 4B; perplexity within 0.3% (Gemma 3 +0.8%). About 2% slower at a
+  1.5k-token context; the cache takes 56% of the f16 size.
 - Prefix cache: a 1048-token chat prompt that comes back after a different one
   costs 0.8 s instead of 4.3 s (1047 tokens restored from system RAM).
 

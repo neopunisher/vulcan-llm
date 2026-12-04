@@ -13,7 +13,8 @@ read -r -a PORTS <<< "${TESTBED_PORTS:-18101 18102 18103 18104}"
 read -r -a ARGS <<< "${TESTBED_ARGS:--c 2048 --kv q8}"
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/radeon_icd.json}
 if [ -z "${TESTBED_VRAM:-}" ]; then
-    dev=$(ls -d /sys/class/drm/card*/device | head -1)
+    # the GPU's own node (card0, card1, ...), not a connector like card1-DP-1
+    dev=$(dirname "$(ls /sys/class/drm/card[0-9]*/device/mem_info_vram_total | head -1)")
     free=$(( ($(cat $dev/mem_info_vram_total) - $(cat $dev/mem_info_vram_used)) >> 20 ))
     TESTBED_VRAM=$(( free / ${#PORTS[@]} - 64 ))
     [ "$TESTBED_VRAM" -lt 64 ] && TESTBED_VRAM=64
@@ -26,7 +27,8 @@ for p in "${PORTS[@]}"; do
     # let each copy see the VRAM the previous one took
     for _ in $(seq 120); do curl -sf "127.0.0.1:$p/health" >/dev/null && break; sleep 0.5; done
 done
-trap 'kill "${pids[@]}" 2>/dev/null; pkill -P $$ 2>/dev/null' TERM INT
+# systemctl stop: take the copies down and exit cleanly (not a failure)
+trap 'kill "${pids[@]}" 2>/dev/null; wait; exit 0' TERM INT
 # one copy dying takes the unit down (systemd restarts it)
 wait -n
 kill "${pids[@]}" 2>/dev/null
