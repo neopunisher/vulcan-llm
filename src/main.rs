@@ -48,6 +48,9 @@ struct ModelArgs {
     /// System RAM (MiB) for saved KV-cache prefixes that later prompts can restore; 0 = off
     #[arg(long, default_value_t = 512)]
     prefix_cache: u64,
+    /// KV cache precision: f16, or q8 (8-bit, about half the memory)
+    #[arg(long, default_value = "f16", value_parser = ["f16", "q8"])]
+    kv: String,
 }
 
 #[derive(Args)]
@@ -139,6 +142,15 @@ enum Cmd {
     /// Compile the matmul kernels only (for RADV_DEBUG=shaders)
     #[command(hide = true)]
     CompileMatmuls,
+    /// Teacher-forced next-token agreement and KL of the q8 KV cache against f16, over a text file
+    KvCmp {
+        #[command(flatten)]
+        m: ModelArgs,
+        file: PathBuf,
+        /// tokens of the file to evaluate
+        #[arg(short, default_value_t = 512)]
+        n: usize,
+    },
     /// Qwen3.5 reference decoder on the CPU: top, gen
     #[command(hide = true)]
     Qwen35 { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
@@ -174,7 +186,7 @@ fn load(a: &ModelArgs) -> Result<Engine> {
     let t0 = Instant::now();
     let g = gguf::Gguf::open(&path)?;
     let tok = Tokenizer::from_gguf(&g)?;
-    let mut model = model::Model::load(g, name, &model::LoadOptions { n_ctx: a.ctx, vram_limit_mib: a.vram_limit, gpu_only: a.gpu_only })?;
+    let mut model = model::Model::load(g, name, &model::LoadOptions { n_ctx: a.ctx, kv_q8: a.kv == "q8", vram_limit_mib: a.vram_limit, gpu_only: a.gpu_only })?;
     model.prefix_cache.budget = a.prefix_cache << 20;
     eprintln!(
         "{} on {} ({} CUs): {} layers, ctx {}, {} MiB VRAM + {} MiB system RAM{}, loaded in {:.1}s",
@@ -321,14 +333,58 @@ fn bench(mut e: Engine, n_prompt: usize, n_gen: usize, profile: bool) -> Result<
     Ok(())
 }
 
+/// Log-softmax of every position of `tokens` (fed one at a time) under the given KV precision.
+fn kv_logprobs(m: &ModelArgs, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+    let mut e = load(m)?;
+    let mut out = Vec::with_capacity(tokens.len());
+    for &t in tokens {
+        let l = e.model.eval(&[t])?;
+        let mx = l.iter().cloned().fold(f32::MIN, f32::max);
+        let lse = mx + l.iter().map(|&x| (x - mx).exp()).sum::<f32>().ln();
+        out.push(l.iter().map(|&x| x - lse).collect());
+    }
+    Ok(out)
+}
+
+fn kv_cmp(mut m: ModelArgs, file: &std::path::Path, n: usize) -> Result<()> {
+    let text = std::fs::read_to_string(file)?;
+    let tok = Tokenizer::from_gguf(&gguf::Gguf::open(&resolve(&m.model)?)?)?;
+    let mut tokens = tok.encode(&text, false)?;
+    tokens.truncate(n.min(m.ctx - 1));
+    m.kv = "f16".into();
+    let a = kv_logprobs(&m, &tokens)?;
+    m.kv = "q8".into();
+    let b = kv_logprobs(&m, &tokens)?;
+    let argmax = |v: &[f32]| v.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
+    let (mut agree, mut kl, mut nll_a, mut nll_b) = (0usize, 0f64, 0f64, 0f64);
+    for i in 0..tokens.len() {
+        agree += (argmax(&a[i]) == argmax(&b[i])) as usize;
+        kl += a[i].iter().zip(&b[i]).map(|(&p, &q)| (p.exp() * (p - q)) as f64).sum::<f64>();
+        if i + 1 < tokens.len() {
+            nll_a -= a[i][tokens[i + 1] as usize] as f64;
+            nll_b -= b[i][tokens[i + 1] as usize] as f64;
+        }
+    }
+    let n = tokens.len() as f64;
+    println!(
+        "{} positions: top-1 agreement {:.2}%, mean KL(f16||q8) {:.5} nats, perplexity f16 {:.3} vs q8 {:.3}",
+        tokens.len(),
+        agree as f64 / n * 100.0,
+        kl / n,
+        (nll_a / (n - 1.0)).exp(),
+        (nll_b / (n - 1.0)).exp()
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Run { m, prompt, raw, n, s } => run(load(&m)?, prompt, raw, n, s.params()),
         Cmd::Serve { m, addr, alias } => {
             let default = resolve(&m.model)?;
-            let opts = (m.ctx, m.vram_limit, m.gpu_only, m.prefix_cache);
+            let opts = (m.ctx, m.vram_limit, m.gpu_only, m.prefix_cache, m.kv.clone());
             let loader = move |p: &std::path::Path| {
-                let a = ModelArgs { model: p.to_string_lossy().into_owned(), ctx: opts.0, vram_limit: opts.1, gpu_only: opts.2, prefix_cache: opts.3 };
+                let a = ModelArgs { model: p.to_string_lossy().into_owned(), ctx: opts.0, vram_limit: opts.1, gpu_only: opts.2, prefix_cache: opts.3, kv: opts.4.clone() };
                 load(&a)
             };
             server::serve(default, alias, &addr, Box::new(loader))
@@ -348,6 +404,7 @@ fn main() -> Result<()> {
         Cmd::Lfm2 { args } => lfm2::cli(&args),
         Cmd::Qwen35 { args } => qwen35::cli(&args),
         Cmd::Requant { input, output } => requant::requant(&input, &output),
+        Cmd::KvCmp { m, file, n } => kv_cmp(m, &file, n),
         Cmd::Tokenize { model, text } => {
             let tok = Tokenizer::from_gguf(&gguf::Gguf::open(&resolve(&model)?)?)?;
             println!("{:?}", tok.prompt(&text)?);
