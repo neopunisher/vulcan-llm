@@ -157,6 +157,9 @@ struct Kernels {
     /// (waves per GQA group, kernel) for each divisor of the group size
     flash: Vec<(usize, Kernel)>,
     flash_combine: Kernel,
+    /// decode gate/up/activation in one pass, [format][silu, gelu]. Opt-in (VULCAN_GLU=1):
+    /// it measured 0-2.5% slower than two matmuls + elementwise on the R9 380.
+    glu: Vec<[Kernel; 2]>,
     /// hybrid models only: causal conv, delta rule, query/gate split
     conv: Option<Kernel>,
     delta: Option<Kernel>,
@@ -210,6 +213,9 @@ struct Scratch {
 pub struct Model {
     pub gpu: Gpu,
     pub hp: Arch,
+    kv_q8: bool,
+    /// VULCAN_NO_FUSE_STORE: separate reduce / bias passes before the RoPE store (for A/B)
+    no_fuse_store: bool,
     pub n_ctx: usize,
     pub name: String,
     pub gguf: Gguf,
@@ -296,6 +302,8 @@ pub struct Timing {
 
 pub struct LoadOptions {
     pub n_ctx: usize,
+    /// 8-bit KV cache (one f32 scale per head and position) instead of f16.
+    pub kv_q8: bool,
     /// Cap on VRAM used by this process in MiB (None = what the driver reports free).
     pub vram_limit_mib: Option<u64>,
     /// Never compute on the CPU: what does not fit is read by the GPU over PCIe.
@@ -578,6 +586,7 @@ impl Model {
         let n_ctx = opts.n_ctx.clamp(64, train.max(64)).next_multiple_of(64);
         let hp = Arch::from_gguf(&gguf, n_ctx)?;
         let (e, nh, nkv, hd, ff) = (hp.n_embd, hp.n_head, hp.n_kv, hp.head_dim, hp.n_ff);
+        ensure!(!opts.kv_q8 || (hd % 32 == 0 && hd <= 256), "--kv q8 needs a head dimension that is a multiple of 32, at most 256 (this model: {hd})");
         let (qw, kw) = (nh * hd, nkv * hd);
         let (n_experts, used) = match hp.ffn {
             Ffn::Experts { n, used } => (n, used),
@@ -621,12 +630,23 @@ impl Model {
             norm: gpu.kernel("norm", spv!("norm"), 4, &[])?,
             addnorm: gpu.kernel("add_norm", spv!("addnorm"), 5, &[])?,
             elt: gpu.kernel("elementwise", spv!("elt"), 3, &[])?,
-            store: gpu.kernel("rope_kv_store", spv!("store"), 3, &[])?,
+            store: if opts.kv_q8 { gpu.kernel("rope_kv_store", spv!("store_q8"), 4, &[])? } else { gpu.kernel("rope_kv_store", spv!("store"), 4, &[])? },
             flash: (1..=nh / nkv)
                 .filter(|gs| (nh / nkv) % gs == 0)
-                .map(|gs| Ok((gs, gpu.kernel("flash_attn", spv!("flash"), 6, &[(nh / nkv / gs) as u32, hd as u32, gs as u32])?)))
+                .map(|gs| {
+                    let spv: &[u8] = if opts.kv_q8 { spv!("flash_q8") } else { spv!("flash") };
+                    Ok((gs, gpu.kernel("flash_attn", spv, 6, &[(nh / nkv / gs) as u32, hd as u32, gs as u32])?))
+                })
                 .collect::<Result<_>>()?,
             flash_combine: gpu.kernel("flash_combine", spv!("flash_combine"), 3, &[hd as u32])?,
+            glu: if std::env::var_os("VULCAN_GLU").is_none() {
+                Vec::new()
+            } else {
+                [Fmt::Q4K, Fmt::Q6K, Fmt::Q40, Fmt::Q80]
+                    .into_iter()
+                    .map(|f| Ok([gpu.kernel("matmul_glu", spv!("matmul_glu"), 4, &[f as u32, 0])?, gpu.kernel("matmul_glu", spv!("matmul_glu"), 4, &[f as u32, 1])?]))
+                    .collect::<Result<_>>()?
+            },
             conv: optional(hp.ssm.is_some(), "conv", spv!("conv"), 3, &[hp.ssm.map_or(4, |m| m.conv_k as u32)])?,
             delta: optional(hp.ssm.is_some(), "delta_rule", spv!("delta"), 9, &[])?,
             qsplit: optional(hp.attn_gate, "qsplit", spv!("qsplit"), 3, &[])?,
@@ -664,6 +684,8 @@ impl Model {
         let ssm = hp.ssm;
         let (cd, vd, nvh) = ssm.map_or((1, 1, 1), |m| (m.conv_dim(), m.value_dim(), m.nv));
         let qkv_part = part(q_rows, e) + 2 * part(kw, e);
+        // fused reduce + RoPE store keeps every projection in part, sliced or not
+        let qkv_fused = [q_rows, kw, kw].into_iter().map(|r| [false, true].map(|b| slices_for(r, e, b).1).into_iter().max().unwrap_or(1) * N_BATCH * r).sum::<usize>();
         let delta_part = if ssm.is_some() { part(cd, e) + part(vd, e) + 2 * part(nvh, e) } else { 0 };
         // Whether a gated FFN may be split between GPU and CPU (see `cpu_ff`).
         let splittable = !opts.gpu_only
@@ -680,7 +702,7 @@ impl Model {
             _ if splittable => (repack::BLOCK..=ff).step_by(repack::BLOCK).map(gated_part).max().unwrap_or(0) + N_BATCH * e,
             _ => gated_part(ff),
         };
-        let part_len = [MAX_ATTN_SLICES * N_BATCH * qw, qkv_part, part(e, qw.max(vd)), ffn_part, delta_part].into_iter().max().unwrap_or(0);
+        let part_len = [MAX_ATTN_SLICES * N_BATCH * qw, qkv_part, qkv_fused, part(e, qw.max(vd)), ffn_part, delta_part].into_iter().max().unwrap_or(0);
 
         let rope_floats = hp.ropes.len() * nb * hp.rope_dim;
         let s = Scratch {
@@ -719,7 +741,8 @@ impl Model {
             hidden_rb: gpu.alloc((nb * e * 4) as u64, Mem::Readback)?,
         };
         let mut marks = vec![("scratch", ld.vram_bytes)];
-        let kv_bytes = (nkv * n_ctx * hd * 2) as u64;
+        // f16: 2 bytes per value; q8: 1 byte plus an f32 scale per 32 values
+        let kv_bytes = if opts.kv_q8 { (nkv * n_ctx * (hd + hd / 32 * 4)) as u64 } else { (nkv * n_ctx * hd * 2) as u64 };
         let mut caches = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
             caches.push(if hp.is_attn(il) { Some((ld.place(kv_bytes)?, ld.place(kv_bytes)?)) } else { None });
@@ -935,6 +958,8 @@ impl Model {
             cb_par,
             fence_par,
             history: Vec::new(),
+            kv_q8: opts.kv_q8,
+            no_fuse_store: std::env::var_os("VULCAN_NO_FUSE_STORE").is_some(),
             prefix_cache: PrefixCache::default(),
             zeros,
             vram_bytes,
@@ -989,15 +1014,22 @@ impl Model {
     /// the first `n` positions; the snapshot stores them back to back.
     fn kv_ranges(&self, n: usize) -> Vec<(vk::Buffer, u64, u64)> {
         let (nkv, hd, ctx) = (self.hp.n_kv as u64, self.hp.head_dim as u64, self.n_ctx as u64);
-        let tile = hd * 64 * 2; // K: [head][pos/64][hd/8][64][8 halves]
+        let b = if self.kv_q8 { 1 } else { 2 }; // bytes per value
+        let tile = hd * 64 * b; // K: [head][pos/64][hd/8][64][8 values]
         let k_len = n.div_ceil(64) as u64 * tile;
-        let v_len = n as u64 * hd * 2; // V: [head][pos][hd halves]
+        let v_len = n as u64 * hd * b; // V: [head][pos][hd values]
+        let scales = nkv * ctx * hd; // q8: f32 scales [head][pos][hd/32] after the data
+        let srow = hd / 32 * 4;
         let mut out = Vec::new();
         for l in &self.layers {
             if let Mixer::Attn(a) = &l.mixer {
                 for h in 0..nkv {
                     out.push((a.kc.buf, h * (ctx / 64) * tile, k_len));
-                    out.push((a.vc.buf, h * ctx * hd * 2, v_len));
+                    out.push((a.vc.buf, h * ctx * hd * b, v_len));
+                    if self.kv_q8 {
+                        out.push((a.kc.buf, scales + h * ctx * srow, n as u64 * srow));
+                        out.push((a.vc.buf, scales + h * ctx * srow, n as u64 * srow));
+                    }
                 }
             }
         }
@@ -1413,8 +1445,21 @@ impl Model {
         let FeedForward::Gated { gate, up, down } = ffn else { unreachable!("not a gated FFN") };
         let s = &self.s;
         let hn = s.hn.all();
+        let gelu = self.hp.ffn == Ffn::GeluGate;
+        // one token, both matrices unsliced and alike: gate, up and the
+        // activation in one dispatch, no round trip through s.gate / s.up
+        if n == 1 && !self.k.glu.is_empty() && gate.fmt == up.fmt && gate.rows == up.rows && gate.cols == up.cols && slices_for(gate.rows, gate.cols, false).1 == 1 {
+            r.dispatch(
+                &self.k.glu[gate.fmt as usize][gelu as usize],
+                &[gate.buf.all(), up.buf.all(), hn, s.mid.all()],
+                &[(gate.cols / repack::BLOCK) as u32, gate.rows as u32],
+                [gate.rows.div_ceil(repack::TILE) as u32, 1, 1],
+            );
+            r.barrier();
+            return self.matmul_into(r, down, s.mid.all(), n, dst);
+        }
         self.matmuls(r, &[(gate, hn, &s.gate), (up, hn, &s.up)], n);
-        let mode = if self.hp.ffn == Ffn::GeluGate { 3 } else { 1 };
+        let mode = if gelu { 3 } else { 1 };
         self.elt(r, mode, &s.gate, &s.up, &s.mid, n * gate.rows, (0, 0.0));
         r.barrier();
         self.matmul_into(r, down, s.mid.all(), n, dst)
@@ -1514,37 +1559,63 @@ impl Model {
             let wo = match &l.mixer {
                 Mixer::Attn(aw) => {
                 let [q, k, v] = &aw.qkv;
-                let q_out = if hp.attn_gate { &s.qg } else { &s.q };
-                self.matmuls(&mut r, &[(q, hn, q_out), (k, hn, &s.k), (v, hn, &s.v)], n);
-                if hp.attn_gate {
-                    let total = n * nh * hd;
-                    r.dispatch(
-                        self.k.qsplit.as_ref().expect("qsplit kernel"),
-                        &[s.qg.all(), s.q.all(), s.agate.all()],
-                        &[total as u32, hd as u32],
-                        [total.div_ceil(64) as u32, 1, 1],
-                    );
-                    r.barrier();
-                }
-                if let Some(bias) = &aw.bias {
-                    for (y, b, w) in [(&s.q, &bias[0], qw), (&s.k, &bias[1], kw), (&s.v, &bias[2], kw)] {
-                        self.elt(&mut r, 2, y, b, y, n * w, (w / 4, 0.0));
+                let rope = s.rope.at((table * N_BATCH * hp.rope_dim * 4) as u64);
+                // Decode only: prefill slices Q/K/V many ways, and summing them
+                // per head here measured ~1% slower than the parallel reduce.
+                if n == 1 && !hp.attn_gate && aw.qk_norm.is_none() && !self.no_fuse_store {
+                    // Q, K, V partials stay in part; the store kernel sums the
+                    // slices, adds the bias, rotates and writes the cache.
+                    let nt = WIDTHS[WIDTHS.iter().position(|&w| w >= n).expect("chunk larger than N_BATCH")];
+                    let mut off = 0usize;
+                    let mut jobs = Vec::new();
+                    for (m, mode, dst, heads) in [(q, 0u32, &s.q, nh), (k, 1, &aw.kc, nkv), (v, 2, &aw.vc, nkv)] {
+                        let (bps, ns) = slices_for(m.rows, m.cols, n > 1);
+                        self.mm_dispatch(&mut r, m, hn, s.part.at((off * 4) as u64), n, bps, ns);
+                        jobs.push((mode, dst, heads, ns, off));
+                        off += ns * nt * m.rows;
                     }
                     r.barrier();
-                }
-                if let Some([wq, wk]) = &aw.qk_norm {
-                    self.norm(&mut r, &s.q, wq, None, &s.q, hd, 0, n * nh);
-                    self.norm(&mut r, &s.k, wk, None, &s.k, hd, 0, n * nkv);
-                    r.barrier();
-                }
-                let rope = s.rope.at((table * N_BATCH * hp.rope_dim * 4) as u64);
-                for (mode, src, dst, heads) in [(0u32, &s.q, &s.q, nh), (1, &s.k, &aw.kc, nkv), (2, &s.v, &aw.vc, nkv)] {
-                    r.dispatch(
-                        &self.k.store,
-                        &[src.all(), rope, dst.all()],
-                        &[mode, heads as u32, hd as u32, pos0 as u32, cap, (hp.rope_dim / 2) as u32],
-                        [heads as u32, n as u32, 1],
-                    );
+                    for (i, (mode, dst, heads, ns, off)) in jobs.into_iter().enumerate() {
+                        let bias = aw.bias.as_ref().map(|b| &b[i]);
+                        r.dispatch(
+                            &self.k.store,
+                            &[s.part.all(), rope, dst.all(), bias.unwrap_or(&s.q).all()],
+                            &[mode, heads as u32, hd as u32, pos0 as u32, cap, (hp.rope_dim / 2) as u32, ns as u32, off as u32, n as u32, bias.is_some() as u32],
+                            [heads as u32, n as u32, 1],
+                        );
+                    }
+                } else {
+                    let q_out = if hp.attn_gate { &s.qg } else { &s.q };
+                    self.matmuls(&mut r, &[(q, hn, q_out), (k, hn, &s.k), (v, hn, &s.v)], n);
+                    if hp.attn_gate {
+                        let total = n * nh * hd;
+                        r.dispatch(
+                            self.k.qsplit.as_ref().expect("qsplit kernel"),
+                            &[s.qg.all(), s.q.all(), s.agate.all()],
+                            &[total as u32, hd as u32],
+                            [total.div_ceil(64) as u32, 1, 1],
+                        );
+                        r.barrier();
+                    }
+                    if let Some(bias) = &aw.bias {
+                        for (y, b, w) in [(&s.q, &bias[0], qw), (&s.k, &bias[1], kw), (&s.v, &bias[2], kw)] {
+                            self.elt(&mut r, 2, y, b, y, n * w, (w / 4, 0.0));
+                        }
+                        r.barrier();
+                    }
+                    if let Some([wq, wk]) = &aw.qk_norm {
+                        self.norm(&mut r, &s.q, wq, None, &s.q, hd, 0, n * nh);
+                        self.norm(&mut r, &s.k, wk, None, &s.k, hd, 0, n * nkv);
+                        r.barrier();
+                    }
+                    for (mode, src, dst, heads) in [(0u32, &s.q, &s.q, nh), (1, &s.k, &aw.kc, nkv), (2, &s.v, &aw.vc, nkv)] {
+                        r.dispatch(
+                            &self.k.store,
+                            &[src.all(), rope, dst.all(), src.all()],
+                            &[mode, heads as u32, hd as u32, pos0 as u32, cap, (hp.rope_dim / 2) as u32, 1, 0, n as u32, 0],
+                            [heads as u32, n as u32, 1],
+                        );
+                    }
                 }
                 r.barrier();
                 let dst = if att_slices == 1 { &s.ao } else { &s.part };

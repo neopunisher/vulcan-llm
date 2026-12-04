@@ -28,10 +28,13 @@ A model argument is a GGUF path or part of a file name in `$VULCAN_MODELS`
 | `matbench <model>` | single-token matmul bandwidth per matrix and slice count (`--batch`: the 32-token prompt kernel, in GFLOPS) |
 | `selftest <model>` | GPU matrix kernels against a CPU reference decoder |
 | `tokenize <model> <text>` | token ids |
+| `kv-cmp <model> <file>` | next-token agreement, KL and perplexity of the 8-bit KV cache against f16, teacher-forced over a text file (`-n` tokens) |
 
 `-c` sets the context length (default 2048). `--vram-limit` caps VRAM use.
 `--prefix-cache` sets the system RAM (MiB, default 512, 0 = off) for saved
-KV-cache prefixes (see Design).
+KV-cache prefixes (see Design). `--kv q8` stores the KV cache in 8 bits with
+one f32 scale per 32 values (1.125 bytes per value instead of 2); see Speed for
+what it costs.
 
 When a model does not fit in VRAM (Llama 3.1 8B, DeepSeek-R1 7B), a share of
 every layer's FFN (the last hidden units: rows of gate and up, the matching
