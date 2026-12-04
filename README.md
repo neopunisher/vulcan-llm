@@ -25,7 +25,7 @@ A model argument is a GGUF path or part of a file name in `$VULCAN_MODELS`
 | `run <model> [prompt]` | one answer, or a chat when no prompt is given (`--raw`, `--temp`, `-n`, `--seed`) |
 | `serve <model>` | HTTP API (default `127.0.0.1:11434`, `--addr`): Ollama-style `/api/generate`, `/api/chat`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, and OpenAI-style `/v1/chat/completions` (streamed or not), `/v1/models`, `/health` as llama-server serves them. `<model>` loads at start under `--alias`; every other GGUF in its folder (or `$VULCAN_MODELS`) is listed by lower-case file name and swapped in when a request names it, one resident at a time |
 | `bench <model>` | prompt and generation speed (`--profile` for GPU time per kernel) |
-| `matbench <model>` | single-token matmul bandwidth per matrix and slice count (`--batch`: the 32-token prompt kernel, in GFLOPS) |
+| `matbench <model>` | single-token matmul bandwidth per matrix and slice count (`--batch`: the prompt kernel at `--nt` tokens, default 32, in GFLOPS and GB/s; at 2 to 8 tokens also the few-token kernel at every waves-per-workgroup count, `*` marking the chosen plan) |
 | `selftest <model>` | GPU matrix kernels against a CPU reference decoder |
 | `tokenize <model> <text>` | token ids |
 
@@ -147,6 +147,54 @@ Anything else is rejected at load time with the reason.
   and token with the activation in an SGPR; it is bound by the latency of those
   scalar loads, so it is specialised on the column count (offsets become
   immediates, freeing SGPRs for loads in flight) and stays at 64 VGPRs.
+  Being arithmetic-bound, its time follows the width it is compiled for, not
+  the tokens used, so it is built in steps of 2 to 16 and of 4 to 32, and a
+  chunk takes the narrowest that holds it.
+- **Few-token kernel.** 2 to 8 tokens (prompt tails, chat follow-ups, decision
+  trees) are still arithmetic-bound on this card: 4 tokens are about 6 VALU
+  operations per weight, which take longer than the weight read. They get
+  their own kernel (`shaders/matmul_small.comp`), built at every width from 2
+  to 8. A workgroup is 2 to 4 waves that split the columns of the same 64 rows
+  and add their sums in LDS, exactly one 256-column block per wave, so there
+  are enough waves without the batch kernel's many column slices and reduce
+  passes, and the waves share one CU's scalar cache for the activations. The
+  wave count is 4 where it divides the blocks, else 3 or 2 (Gemma 3's 2560
+  columns are 10 blocks: 4 waves left half of the last slice idle and made 4
+  tokens slower than the batch kernel). The 8 groups of a block are unrolled
+  for 4-wave workgroups at up to 4 tokens only; 2- and 3-wave workgroups ran
+  5% slower unrolled. Q4_0 is not dequantized: `d * (sum(q * x) - 8 *
+  sum(x))`, with the activation sums computed once per workgroup. ms per eval
+  of N tokens (median of 15), before (batch kernel at width 4, 8, 16) and after
+  (few-token kernel to 8, then the batch kernel at the exact width):
+
+  | N | 2 | 3 | 4 | 5 | 6 | 8 | 12 | 16 |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|
+  | Llama 3.2 3B | 21.3 | 21.6 | 21.9 | 28.5 | 28.8 | 29.4 | 46.7 | 47.7 |
+  | | 17.1 | 18.3 | 19.7 | 21.2 | 23.2 | 26.9 | 39.0 | 47.8 |
+  | Qwen2.5 3B | 20.9 | 21.2 | 21.6 | 28.7 | 28.9 | 29.6 | 46.7 | 47.8 |
+  | | 17.1 | 18.3 | 19.7 | 21.6 | 23.3 | 27.1 | 38.8 | 47.8 |
+  | Phi-3 mini (Q4_0) | 23.9 | 24.2 | 24.5 | 35.0 | 35.4 | 36.0 | 59.0 | 60.3 |
+  | | 17.7 | 18.1 | 19.6 | 22.8 | 25.3 | 31.2 | 47.7 | 60.3 |
+  | Gemma 3 4B | 26.2 | 26.6 | 27.0 | 35.0 | 35.4 | 36.2 | 56.4 | 57.9 |
+  | | 22.2 | 23.8 | 25.7 | 27.5 | 29.6 | 34.0 | 47.4 | 58.1 |
+  | Granite 3.1 3B-A800M (MoE) | 16.9 | 17.9 | 18.4 | 20.0 | 21.1 | 22.0 | 27.2 | 30.9 |
+  | | 16.2 | 17.4 | 18.0 | 19.2 | 20.6 | 21.8 | 26.3 | 30.8 |
+
+  8 tokens still cost 1.6x one: the multiply-adds alone are 8 per weight, and
+  an unrolled 8-token kernel no longer fits the instruction cache. `vulcan
+  matbench <model> --batch --nt N` times every waves-per-workgroup and slice
+  count per matrix, but alone: in a layer q/k/v and gate/up run concurrently,
+  which favours many small workgroups over what wins in isolation (one slice
+  of 8 waves, say), so check a plan end to end before trusting it.
+
+  It adds its sums in a different order than the batch kernel, so results
+  move in the last bits (selftest: relative error ~3e-7 against the CPU, like
+  the batch kernel). Dense models' greedy output stays the same, but a
+  mixture of experts can route a near-tie the other way: on granite a 6-token
+  prompt tail moves layer-0 router logits by 2e-6 and the last layer's by
+  1e-3, and 18 tokens later layer 8's 8th and 9th experts, 1.7e-4 apart,
+  swap, after which the greedy text diverges. With the batch kernel instead
+  the output is bit-identical to before.
 - **Mixture of experts** is routed on the GPU. A prompt batch groups tokens by
   expert so each expert's weights are read once per group.
 - **KV cache** is f16 in VRAM, laid out per attention kernel.

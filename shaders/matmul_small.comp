@@ -1,0 +1,185 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+// Quantized matrix * a few (2-8) vectors. Same layout as the other matmuls
+// (repack.rs: one wave = 64 consecutive output rows, every weight load a
+// coalesced 1 KiB burst, every activation load uniform across the wave).
+//
+// A few vectors are ALU-bound on GCN3 like the prompt batch (one v_mac_f32 per
+// weight and token, the activation in an SGPR), but with too little work per
+// workgroup to hide latency with the 1024-wave column slicing of
+// matmul_batch.comp. So here a workgroup is KS waves that split the columns of
+// the same 64 rows between them, block by block, and add their sums in LDS:
+// enough waves without global column slices and their reduce passes, and the
+// KS waves, on one CU, read the same activations through one scalar cache.
+//
+// Q4_0 weights are not dequantized: w = (q - 8) * d, so sum(w * x) =
+// d * (sum(q * x) - 8 * sum(x)). The workgroup first sums each activation
+// vector over every 32 columns into LDS, so the inner loop is one conversion
+// and NT multiply-adds per weight instead of NT + 2. (That measured 10% faster
+// on Phi-3 at 4 tokens, but no faster for the K-quants, whose dequantization
+// is kept, in the same order as matmul_batch.comp.)
+layout(local_size_x_id = 3) in; // 64 * KS
+layout(constant_id = 0) const uint FMT = 0;
+layout(constant_id = 1) const uint NT = 4;   // vectors per dispatch
+layout(constant_id = 2) const uint XS = 0;   // vec4 per input vector (x_stride)
+layout(constant_id = 4) const uint LDSN = 64; // floats of LDS: max(Q4_0 sums, KS * 64 * NT)
+layout(constant_id = 5) const uint UNROLL = 1; // unroll the 8 groups of a block
+
+const uint KS = gl_WorkGroupSize.x / 64u;
+const bool FACTOR = FMT == 2u; // see above
+
+layout(set = 0, binding = 0) readonly restrict buffer W { uvec4 w[]; };
+layout(set = 0, binding = 1) readonly restrict buffer X { vec4 x[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer Y { float y[]; };
+
+layout(push_constant) uniform P {
+    uint n_blocks;  // 256-column blocks per row
+    uint bps;       // blocks per slice
+    uint x_stride;  // vec4 per input vector (== XS)
+    uint y_stride;  // rows (floats per output vector)
+    uint n_tok;     // vectors actually wanted (<= NT)
+};
+
+float acc[NT];
+// Q4_0: activation sums per 32 columns, [group in slice][token]; then the waves' results.
+shared float lds[LDSN];
+
+vec4 bytes4(uint v) {
+    return vec4(float(v & 255u), float((v >> 8) & 255u), float((v >> 16) & 255u), float(v >> 24));
+}
+
+#define MAC4(s, a, v) s += a.x * v.x; s += a.y * v.y; s += a.z * v.z; s += a.w * v.w;
+
+// sum(q * x) over 16 columns starting at vec4 column `col`, for token t.
+#define Q16(s, q, col, t) { \
+    uint i_ = t * XS + (col); \
+    vec4 a0 = bytes4(q.x), a1 = bytes4(q.y), a2 = bytes4(q.z), a3 = bytes4(q.w); \
+    MAC4(s, a0, x[i_]) MAC4(s, a1, x[i_ + 1u]) MAC4(s, a2, x[i_ + 2u]) MAC4(s, a3, x[i_ + 3u]) \
+}
+
+// w * x over 16 columns of dequantized weights a0..a3, starting at vec4 column `col`, for token t.
+#define W16(s, a0, a1, a2, a3, col, t) { \
+    uint i_ = t * XS + (col); \
+    MAC4(s, a0, x[i_]) MAC4(s, a1, x[i_ + 1u]) MAC4(s, a2, x[i_ + 2u]) MAC4(s, a3, x[i_ + 3u]) \
+}
+
+// 32 weights q (lo: columns 0..15, hi: 16..31) with one scale and offset; g:
+// their group in the slice.
+#define GROUP32(lo, hi, s, o, col, g) { \
+    uvec4 l_ = lo, h_ = hi; \
+    if (FACTOR) { \
+        [[unroll]] for (uint t = 0; t < NT; t++) { \
+            float p_ = 0.0; \
+            Q16(p_, l_, col, t) Q16(p_, h_, (col) + 4u, t) \
+            acc[t] += s * p_ + o * lds[(g) * NT + t]; \
+        } \
+    } else { \
+        { vec4 a0 = bytes4(l_.x) * s + o, a1 = bytes4(l_.y) * s + o, a2 = bytes4(l_.z) * s + o, a3 = bytes4(l_.w) * s + o; \
+          [[unroll]] for (uint t = 0; t < NT; t++) W16(acc[t], a0, a1, a2, a3, col, t) } \
+        { vec4 a0 = bytes4(h_.x) * s + o, a1 = bytes4(h_.y) * s + o, a2 = bytes4(h_.z) * s + o, a3 = bytes4(h_.w) * s + o; \
+          [[unroll]] for (uint t = 0; t < NT; t++) W16(acc[t], a0, a1, a2, a3, (col) + 4u, t) } \
+    } \
+}
+
+#define BLOCKS(ATTR) \
+    for (uint b = b0 + wave; b < b1; b += KS) { \
+        uint base = (tile * n_blocks + b) * rec * 64u + lane; \
+        uint lb = b - b0; \
+        if (FMT == 0u) { \
+            uvec4 h = w[base]; \
+            vec2 dm = unpackHalf2x16(h.x); \
+            uint s0 = h.y & 0x3F3F3F3Fu; \
+            uint m0 = h.z & 0x3F3F3F3Fu; \
+            uint s1 = (h.w & 0x0F0F0F0Fu) | ((h.y >> 2) & 0x30303030u); \
+            uint m1 = ((h.w >> 4) & 0x0F0F0F0Fu) | ((h.z >> 2) & 0x30303030u); \
+            ATTR for (uint j = 0; j < 8u; j++) { \
+                uvec4 n = w[base + (1u + j) * 64u]; \
+                uint sh = 8u * (j & 3u); \
+                float sc = float(((j < 4u ? s0 : s1) >> sh) & 255u) * dm.x; \
+                float mn = -float(((j < 4u ? m0 : m1) >> sh) & 255u) * dm.y; \
+                GROUP32(n & 0x0F0F0F0Fu, (n >> 4) & 0x0F0F0F0Fu, sc, mn, b * 64u + j * 8u, lb * 8u + j) \
+            } \
+        } else if (FMT == 1u) { \
+            uvec4 scales = w[base]; \
+            float scale = uintBitsToFloat(w[base + 64u].x); \
+            ATTR for (uint p = 0; p < 8u; p++) { \
+                uvec4 n = w[base + (2u + p) * 64u]; \
+                uvec4 hq = w[base + (10u + p / 2u) * 64u]; \
+                uvec2 hh = (p & 1u) == 0u ? hq.xy : hq.zw; \
+                const uvec4 sv = uvec4(0, 2, 4, 6); \
+                uvec4 lo = (n & 0x0F0F0F0Fu) | (((uvec4(hh.x) >> sv) & 0x03030303u) << 4); \
+                uvec4 hi = ((n >> 4) & 0x0F0F0F0Fu) | (((uvec4(hh.y) >> sv) & 0x03030303u) << 4); \
+                uint word = scales[p / 2u]; \
+                int bit = int(16u * (p & 1u)); \
+                float sa = float(bitfieldExtract(int(word), bit, 8)) * scale; \
+                float sb = float(bitfieldExtract(int(word), bit + 8, 8)) * scale; \
+                uint col = b * 64u + p * 8u; \
+                { float o_ = -32.0 * sa; \
+                  vec4 a0 = bytes4(lo.x) * sa + o_, a1 = bytes4(lo.y) * sa + o_, a2 = bytes4(lo.z) * sa + o_, a3 = bytes4(lo.w) * sa + o_; \
+                  [[unroll]] for (uint t = 0; t < NT; t++) W16(acc[t], a0, a1, a2, a3, col, t) } \
+                { float o_ = -32.0 * sb; \
+                  vec4 a0 = bytes4(hi.x) * sb + o_, a1 = bytes4(hi.y) * sb + o_, a2 = bytes4(hi.z) * sb + o_, a3 = bytes4(hi.w) * sb + o_; \
+                  [[unroll]] for (uint t = 0; t < NT; t++) W16(acc[t], a0, a1, a2, a3, col + 4u, t) } \
+            } \
+        } else if (FMT == 2u) { \
+            uvec4 h = w[base]; \
+            ATTR for (uint j = 0; j < 8u; j++) { \
+                uvec4 n = w[base + (1u + j) * 64u]; \
+                vec2 pair = unpackHalf2x16(h[j / 2u]); \
+                float d = (j & 1u) == 0u ? pair.x : pair.y; \
+                GROUP32(n & 0x0F0F0F0Fu, (n >> 4) & 0x0F0F0F0Fu, d, -8.0 * d, b * 64u + j * 8u, lb * 8u + j) \
+            } \
+        } else { \
+            uvec4 h = w[base]; \
+            ATTR for (uint j = 0; j < 8u; j++) { \
+                uvec4 n0 = w[base + (1u + 2u * j) * 64u]; \
+                uvec4 n1 = w[base + (2u + 2u * j) * 64u]; \
+                vec2 pair = unpackHalf2x16(h[j / 2u]); \
+                float d = (j & 1u) == 0u ? pair.x : pair.y; \
+                GROUP32(n0, n1, d, -128.0 * d, b * 64u + j * 8u, lb * 8u + j) \
+            } \
+        } \
+    }
+
+void main() {
+    uint tile = gl_WorkGroupID.x;
+    uint slice = gl_WorkGroupID.y;
+    // gl_SubgroupID, unlike gl_LocalInvocationID.x / 64, is known to be
+    // uniform, so the activation loads stay scalar.
+    uint lane = gl_SubgroupInvocationID;
+    uint wave = gl_SubgroupID;
+    [[unroll]] for (uint t = 0; t < NT; t++) acc[t] = 0.0;
+
+    uint b0 = slice * bps;
+    uint b1 = min(b0 + bps, n_blocks);
+    if (FACTOR) {
+        uint n = (b1 - b0) * 8u * NT;
+        for (uint k = gl_LocalInvocationID.x; k < n; k += gl_WorkGroupSize.x) {
+            uint g = k / NT, t = k % NT;
+            uint i = t * XS + b0 * 64u + g * 8u;
+            vec4 s = x[i] + x[i + 1u] + x[i + 2u] + x[i + 3u] + x[i + 4u] + x[i + 5u] + x[i + 6u] + x[i + 7u];
+            lds[k] = s.x + s.y + s.z + s.w;
+        }
+        barrier();
+    }
+
+    uint rec = FMT == 1u ? 14u : (FMT == 3u ? 17u : 9u);
+    // Unrolled, each block's weight loads are issued together; but the code of
+    // a wide unrolled kernel no longer fits the instruction cache.
+    if (UNROLL != 0u) { BLOCKS([[unroll]]) } else { BLOCKS([[dont_unroll]]) }
+    if (KS > 1u) {
+        if (FACTOR) barrier(); // the group sums are no longer needed
+        if (wave > 0u)
+            [[unroll]] for (uint t = 0; t < NT; t++) lds[(t * KS + wave) * 64u + lane] = acc[t];
+        barrier();
+        if (wave > 0u) return;
+        [[unroll]] for (uint t = 0; t < NT; t++)
+            for (uint k = 1u; k < KS; k++) acc[t] += lds[(t * KS + k) * 64u + lane];
+    }
+    uint row = tile * 64u + lane;
+    if (row >= y_stride) return; // last tile of a matrix that is not a multiple of 64
+    for (uint t = 0; t < n_tok; t++)
+        y[(slice * n_tok + t) * y_stride + row] = acc[t];
+}

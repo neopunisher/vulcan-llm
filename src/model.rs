@@ -11,8 +11,11 @@ use std::collections::BTreeMap;
 
 /// Prompt tokens evaluated per submission.
 pub const N_BATCH: usize = 32;
-/// Matmul pipeline widths; a chunk uses the smallest one that holds it.
-const WIDTHS: [usize; 5] = [1, 4, 8, 16, N_BATCH];
+/// Matmul pipeline widths; a chunk uses the smallest one that holds it. The
+/// batch kernel is ALU-bound, so its time grows with the width, not with the
+/// tokens actually used: small chunks (prompt tails, chat follow-ups, a few
+/// decode streams) get a width that fits them closely.
+const WIDTHS: [usize; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, N_BATCH];
 const MAX_ATTN_SLICES: usize = 16;
 /// VRAM left free for the driver, command buffers and the desktop.
 const VRAM_HEADROOM: u64 = 64 << 20;
@@ -35,6 +38,18 @@ fn batch_kernel(gpu: &Gpu, fmt: Fmt, nt: usize, cols: usize) -> Result<Kernel> {
     gpu.kernel("matmul_batch", spv!("matmul_batch"), 3, &[fmt as u32, nt as u32, (cols / 4) as u32])
 }
 
+/// The matmul for a few vectors (shaders/matmul_small.comp), for `nt` vectors
+/// of `cols` columns, as workgroups of `ks` waves, with `lds` floats of LDS
+/// (`small_lds`).
+fn small_kernel(gpu: &Gpu, fmt: Fmt, nt: usize, cols: usize, ks: usize, lds: usize) -> Result<Kernel> {
+    // Unrolled, 8 vectors no longer fit the instruction cache: 2 ms slower on
+    // Llama 3.2 3B. Workgroups of 2 or 3 waves lose from unrolling even at 2 to
+    // 4 vectors: Gemma 3 (10-block matrices, 2 waves) 4 tokens 27.4 -> 25.7 ms
+    // without it, while 4-wave models gain up to 1.5%.
+    let unroll = nt <= 4 && ks == 4;
+    gpu.kernel("matmul_small", spv!("matmul_small"), 3, &[fmt as u32, nt as u32, (cols / 4) as u32, 64 * ks as u32, lds as u32, unroll as u32])
+}
+
 /// Compile every matmul variant and exit; with RADV_DEBUG=shaders this dumps
 /// their ISA without loading a model.
 pub fn compile_matmuls() -> Result<()> {
@@ -44,6 +59,9 @@ pub fn compile_matmuls() -> Result<()> {
             if nt == 1 {
                 gpu.kernel("matmul", spv!("matmul"), 3, &[fmt as u32, 1])?;
             } else {
+                if nt <= SMALL_MAX {
+                    small_kernel(&gpu, fmt, nt, 3072, 4, small_lds(fmt, nt, 4, 4))?;
+                }
                 batch_kernel(&gpu, fmt, nt, 3072)?;
             }
         }
@@ -141,8 +159,9 @@ struct Layer {
 struct Kernels {
     /// single token, [format]
     matmul: [Kernel; 4],
-    /// batched, specialised on the column count; built at load: (format, width, cols)
-    matmul_batch: std::cell::RefCell<std::collections::HashMap<(Fmt, usize, usize), Kernel>>,
+    /// batched and few-vector, specialised on the column count; built at load:
+    /// (format, width, cols, waves per workgroup or 0 for the batch kernel, LDS floats)
+    matmul_batch: std::cell::RefCell<std::collections::HashMap<(Fmt, usize, usize, usize, usize), Kernel>>,
     /// [format], only for mixture-of-experts models
     moe: Vec<Kernel>,
     moe_batch: Vec<Kernel>,
@@ -315,7 +334,8 @@ struct Loader<'a> {
     cpu_side: bool,
     cpu_bytes: u64,
     /// (format, columns) of every matrix, for the batched kernels
-    shapes: Vec<(Fmt, usize)>,
+    /// (format, rows, cols) of every matrix, for building the matmul pipelines
+    shapes: Vec<(Fmt, usize, usize)>,
 }
 
 type Perm<'a> = Option<&'a dyn Fn(usize) -> usize>;
@@ -398,8 +418,8 @@ impl Loader<'_> {
         let mut packed = vec![0u8; repack::packed_bytes(fmt, rows, cols)];
         repack::repack(fmt, rows, cols, data, &mut packed);
         let buf = self.put(&packed)?;
-        if !self.shapes.contains(&(fmt, cols)) {
-            self.shapes.push((fmt, cols));
+        if !self.shapes.contains(&(fmt, rows, cols)) {
+            self.shapes.push((fmt, rows, cols));
         }
         Ok(Matrix { buf, fmt, rows, cols, permuted: perm.is_some(), name: name.to_string(), cpu: self.cpu_side })
     }
@@ -461,19 +481,87 @@ impl Loader<'_> {
     }
 }
 
-/// (blocks per slice, slices) for one matmul. Narrow matrices are cut along
-/// their columns to give the 28 CUs enough waves; the best count differs
-/// between the memory-bound single-vector case and the ALU-bound batch.
-fn slices_for(rows: usize, cols: usize, batch: bool) -> (usize, usize) {
+/// Widest chunk for the few-vector kernel (shaders/matmul_small.comp).
+const SMALL_MAX: usize = 8;
+/// LDS a workgroup may use (Vulkan's guaranteed minimum; GCN has 64 KiB).
+const LDS_BYTES: usize = 32 << 10;
+thread_local! {
+    /// matbench: the plan to use instead of `plan`'s choice for chunks of more than one token.
+    static PLAN_OVERRIDE: std::cell::Cell<Option<Plan>> = const { std::cell::Cell::new(None) };
+}
+
+/// How one matmul over a chunk runs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Plan {
+    /// Waves per workgroup of the few-vector kernel, which split its columns;
+    /// 0: the single-vector or batch kernel.
+    ks: usize,
+    /// 256-column blocks per column slice.
+    bps: usize,
+    slices: usize,
+}
+
+impl Plan {
+    fn new(ks: usize, n_blocks: usize, want: usize) -> Plan {
+        let bps = n_blocks.div_ceil(want.clamp(1, n_blocks));
+        Plan { ks, bps, slices: n_blocks.div_ceil(bps) }
+    }
+}
+
+/// Floats of LDS the few-vector kernel needs: Q4_0's activation sums per 32
+/// columns of a slice, then the waves' results.
+fn small_lds(fmt: Fmt, nt: usize, ks: usize, bps: usize) -> usize {
+    let sums = if fmt == Fmt::Q40 { bps * 8 * nt } else { 0 };
+    let waves = if ks > 1 { ks * 64 * nt } else { 0 };
+    sums.max(waves).max(1)
+}
+
+/// The plan for one matmul of a `rows` x `cols` matrix over `n_tok` vectors.
+/// Narrow matrices are cut along their columns to give the 28 CUs enough
+/// waves; the best count differs between the memory-bound single vector and
+/// the ALU-bound batch.
+fn plan(fmt: Fmt, rows: usize, cols: usize, n_tok: usize) -> Plan {
     let n_blocks = cols / repack::BLOCK;
     let tiles = rows.div_ceil(repack::TILE);
+    let nt = WIDTHS.iter().copied().find(|&w| w >= n_tok).expect("chunk larger than N_BATCH");
+    if let Some(p) = PLAN_OVERRIDE.with(|o| o.get()).filter(|_| nt > 1) {
+        return p;
+    }
+    if nt > 1
+        && nt <= SMALL_MAX
+        && let Some(p) = small_plan(fmt, n_blocks, nt)
+    {
+        return p;
+    }
     // Tuned on the R9 380 with Llama 3.2 3B.
     // 64 measured best end to end for one token: more slices win in isolation
     // (see `vulcan matbench`) but lose to the extra reduce passes.
-    let waves: usize = if batch { 1024 } else { 64 };
-    let want = waves.div_ceil(tiles).clamp(1, n_blocks);
-    let bps = n_blocks.div_ceil(want);
-    (bps, n_blocks.div_ceil(bps))
+    let waves: usize = if nt == 1 { 64 } else { 1024 };
+    Plan::new(0, n_blocks, waves.div_ceil(tiles))
+}
+
+/// The pipeline cache key of a matmul at width `nt` (see `Kernels::matmul_batch`).
+fn mm_key(fmt: Fmt, nt: usize, cols: usize, p: Plan) -> (Fmt, usize, usize, usize, usize) {
+    (fmt, nt, cols, p.ks, if p.ks > 0 { small_lds(fmt, nt, p.ks, p.bps) } else { 0 })
+}
+
+/// The few-vector kernel's plan, or None if it would not fit the LDS.
+///
+/// Every wave takes exactly one 256-column block: a workgroup's ks waves split
+/// a slice of ks blocks. ks is 4 if it divides the blocks evenly, else 3 or 2,
+/// so no wave of the last slice idles; only a block count none of those divide
+/// (or that would need more than 12 slices of 3 or 2) gets an uneven last slice
+/// of ks = 4. Measured on the R9 380 (`vulcan matbench --batch --nt N`, then
+/// end to end): fewer waves per workgroup or more blocks per wave look as good
+/// in isolation, but q/k/v and gate/up run concurrently in a layer, where many
+/// small workgroups fill the GPU better. Gemma 3's 2560 columns (10 blocks)
+/// were the case that showed it: 4 waves and 4 / 4 / 2 blocks per slice made 4
+/// tokens slower than the batch kernel (27.4 ms against 27.1), 2 waves and 5
+/// slices make them 25.7 ms (with `small_kernel`'s unrolling rule).
+fn small_plan(fmt: Fmt, n_blocks: usize, nt: usize) -> Option<Plan> {
+    let ks = [4, 3, 2].into_iter().find(|&k| n_blocks.is_multiple_of(k) && n_blocks / k <= 12).unwrap_or(n_blocks.min(4));
+    let p = Plan { ks, bps: ks, slices: n_blocks.div_ceil(ks) };
+    (small_lds(fmt, nt, p.ks, p.bps) * 4 <= LDS_BYTES).then_some(p)
 }
 
 /// Start recording a GPU segment (one submission).
@@ -651,12 +739,12 @@ impl Model {
 
         // `part` holds attention slices, or the slices of one concurrent matmul group.
         let part = |rows: usize, cols: usize| {
-            [false, true]
-                .map(|batch| match slices_for(rows, cols, batch).1 {
+            WIDTHS
+                .into_iter()
+                .flat_map(|nt| [Fmt::Q4K, Fmt::Q6K, Fmt::Q40, Fmt::Q80].map(|f| match plan(f, rows, cols, nt).slices {
                     1 => 0,
                     n => n * N_BATCH * rows,
-                })
-                .into_iter()
+                }))
                 .max()
                 .unwrap_or(0)
         };
@@ -906,9 +994,13 @@ impl Model {
         let (vram_bytes, host_bytes, cpu_bytes, staging) = (ld.vram_bytes, ld.host_bytes, ld.cpu_bytes, ld.staging);
         {
             let mut cache = k.matmul_batch.borrow_mut();
-            for &(fmt, cols) in &ld.shapes {
+            for &(fmt, rows, cols) in &ld.shapes {
                 for &nt in &WIDTHS[1..] {
-                    cache.insert((fmt, nt, cols), batch_kernel(&gpu, fmt, nt, cols)?);
+                    let p = plan(fmt, rows, cols, nt);
+                    let key = mm_key(fmt, nt, cols, p);
+                    if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(key) {
+                        e.insert(if p.ks > 0 { small_kernel(&gpu, fmt, nt, cols, p.ks, key.4)? } else { batch_kernel(&gpu, fmt, nt, cols)? });
+                    }
                 }
             }
         }
@@ -1277,16 +1369,16 @@ impl Model {
         let mut sliced = Vec::new();
         let mut off = 0u64;
         for &(m, x, y) in jobs {
-            let (bps, n_slices) = slices_for(m.rows, m.cols, n_tok > 1);
-            let dst = if n_slices == 1 {
+            let p = plan(m.fmt, m.rows, m.cols, n_tok);
+            let dst = if p.slices == 1 {
                 y.all()
             } else {
                 let part = self.s.part.at(off);
-                sliced.push((part, y, m.rows, n_slices));
-                off += (n_slices * nt * m.rows * 4) as u64;
+                sliced.push((part, y, m.rows, p.slices));
+                off += (p.slices * nt * m.rows * 4) as u64;
                 part
             };
-            self.mm_dispatch(r, m, x, dst, n_tok, bps, n_slices);
+            self.mm_dispatch(r, m, x, dst, n_tok, p);
         }
         r.barrier();
         if !sliced.is_empty() {
@@ -1297,25 +1389,31 @@ impl Model {
         }
     }
 
-    /// One matmul dispatch over `n_slices` column slices of `bps` blocks each;
+    /// One matmul dispatch over `p.slices` column slices of `p.bps` blocks each;
     /// slice k writes its partial sums at dst[(k * n_tok + t) * rows + row].
-    #[allow(clippy::too_many_arguments)]
-    fn mm_dispatch(&self, r: &mut Rec, m: &Matrix, x: BufRange, dst: BufRange, n_tok: usize, bps: usize, n_slices: usize) {
+    fn mm_dispatch(&self, r: &mut Rec, m: &Matrix, x: BufRange, dst: BufRange, n_tok: usize, p: Plan) {
         let width = WIDTHS.iter().position(|&w| w >= n_tok).expect("chunk larger than N_BATCH");
         // x must cover all NT vectors the shader reads, even unused ones.
         debug_assert!(x.len >= (WIDTHS[width] * m.cols * 4) as u64);
         let mut cache = self.k.matmul_batch.borrow_mut();
+        let nt = WIDTHS[width];
         let k = if width == 0 {
             &self.k.matmul[m.fmt as usize]
         } else {
-            let nt = WIDTHS[width];
-            cache.entry((m.fmt, nt, m.cols)).or_insert_with(|| batch_kernel(&self.gpu, m.fmt, nt, m.cols).expect("matmul_batch pipeline"))
+            let key = mm_key(m.fmt, nt, m.cols, p);
+            cache.entry(key).or_insert_with(|| {
+                if p.ks > 0 {
+                    small_kernel(&self.gpu, m.fmt, nt, m.cols, p.ks, key.4).expect("matmul_small pipeline")
+                } else {
+                    batch_kernel(&self.gpu, m.fmt, nt, m.cols).expect("matmul_batch pipeline")
+                }
+            })
         };
         r.dispatch(
             k,
             &[m.buf.all(), x, dst],
-            &[(m.cols / repack::BLOCK) as u32, bps as u32, (m.cols / 4) as u32, m.rows as u32, n_tok as u32],
-            [m.rows.div_ceil(repack::TILE) as u32, n_slices as u32, 1],
+            &[(m.cols / repack::BLOCK) as u32, p.bps as u32, (m.cols / 4) as u32, m.rows as u32, n_tok as u32],
+            [m.rows.div_ceil(repack::TILE) as u32, p.slices as u32, 1],
         );
     }
 
@@ -1331,18 +1429,18 @@ impl Model {
     /// One matmul whose partial sums are left unreduced for `add_norm`.
     /// Returns (partials, slice count); ends with a barrier.
     fn matmul_partial(&self, r: &mut Rec, m: &Matrix, x: BufRange, n_tok: usize) -> (BufRange, usize) {
-        let dst = if slices_for(m.rows, m.cols, n_tok > 1).1 == 1 { self.s.tmp.all() } else { self.s.part.all() };
+        let dst = if plan(m.fmt, m.rows, m.cols, n_tok).slices == 1 { self.s.tmp.all() } else { self.s.part.all() };
         (dst, self.matmul_into(r, m, x, n_tok, dst))
     }
 
     /// One matmul whose partial sums go to `dst`, one slice after another.
     /// Returns the slice count; ends with a barrier.
     fn matmul_into(&self, r: &mut Rec, m: &Matrix, x: BufRange, n_tok: usize, dst: BufRange) -> usize {
-        let (bps, n_slices) = slices_for(m.rows, m.cols, n_tok > 1);
-        debug_assert!(dst.len >= (n_slices * n_tok * m.rows * 4) as u64);
-        self.mm_dispatch(r, m, x, dst, n_tok, bps, n_slices);
+        let p = plan(m.fmt, m.rows, m.cols, n_tok);
+        debug_assert!(dst.len >= (p.slices * n_tok * m.rows * 4) as u64);
+        self.mm_dispatch(r, m, x, dst, n_tok, p);
         r.barrier();
-        n_slices
+        p.slices
     }
 
     /// h += residual_scale * sum(part slices); hn = norm(h). Ends with a barrier.
@@ -1429,7 +1527,7 @@ impl Model {
         let hn = s.hn.all();
         match ffn {
             FeedForward::Gated { down, .. } => {
-                let dst = if slices_for(down.rows, down.cols, n > 1).1 == 1 { s.tmp.all() } else { s.part.all() };
+                let dst = if plan(down.fmt, down.rows, down.cols, n).slices == 1 { s.tmp.all() } else { s.part.all() };
                 (dst, self.gated_into(r, ffn, n, dst))
             }
             FeedForward::Plain { up, down } => {
@@ -1696,10 +1794,10 @@ impl Model {
 
     /// Time the single-vector matmul on each first-layer matrix and the output
     /// projection, at several slice counts. Reports effective weight bandwidth.
-    /// Batched (prefill) matmul speed per matrix and slice count, at N_BATCH tokens.
-    pub fn matbench_batch(&mut self) -> Result<()> {
+    /// Batched matmul speed per matrix and slice count, at `nt` tokens.
+    pub fn matbench_batch(&mut self, nt: usize) -> Result<()> {
         const REPS: usize = 32;
-        let nt = N_BATCH;
+        ensure!(WIDTHS.contains(&nt) && nt > 1, "--nt must be one of {:?}", &WIDTHS[1..]);
         let (l, a) = self.probe_layer();
         let mut ms: Vec<&Matrix> = a.qkv.iter().collect();
         ms.push(&a.wo);
@@ -1709,7 +1807,8 @@ impl Model {
             FeedForward::Experts { .. } => {}
         }
         let max_rows = ms.iter().map(|m| m.rows).max().unwrap_or(0);
-        let part = self.gpu.alloc((max_rows * nt * 32 * 4) as u64, Mem::Device)?;
+        let max_part = ms.iter().map(|m| m.rows * (m.cols / repack::BLOCK).max(64)).max().unwrap_or(0);
+        let part = self.gpu.alloc((max_part * nt * 4) as u64, Mem::Device)?;
         let y = self.gpu.alloc((max_rows * nt * 4) as u64, Mem::Device)?;
         let qp = self.gpu.query_pool()?;
         // warm the clocks
@@ -1717,36 +1816,55 @@ impl Model {
             let m = ms[ms.len() - 1];
             let mut r = Rec::begin(&self.gpu, self.cb, None)?;
             for _ in 0..40 {
-                let (bps, n) = slices_for(m.rows, m.cols, true);
-                self.mm_dispatch(&mut r, m, self.s.mid.all(), part.all(), nt, bps, n);
+                self.mm_dispatch(&mut r, m, self.s.mid.all(), part.all(), nt, plan(m.fmt, m.rows, m.cols, nt));
                 r.barrier();
             }
             r.end()?;
             self.gpu.submit(self.cb, self.fence)?;
             self.gpu.wait(self.fence)?;
         }
-        println!("{:<26} {:>5} {:>11} {:>6} {:>6} {:>9} {:>9} {:>8}", "matrix", "fmt", "rows x cols", "slices", "waves", "mm us", "red us", "GFLOPS");
-        let mut tot = 0.0;
+        println!("{:<26} {:>5} {:>11} {:>6} {:>8} {:>9} {:>9} {:>8} {:>6}", "matrix", "fmt", "rows x cols", "slices", "ks/waves", "mm us", "red us", "GFLOPS", "GB/s");
+        let (mut tot, mut tot_tuned) = (0.0, 0.0);
         for m in ms {
             let n_blocks = m.cols / repack::BLOCK;
             let tiles = m.rows.div_ceil(repack::TILE);
-            let tuned = slices_for(m.rows, m.cols, true).1;
-            let mut best = f64::MAX;
-            for want in [1usize, 2, 3, 4, 6, 8, 12, 16, 24, 32] {
-                if want > n_blocks {
-                    break;
+            let small = nt <= SMALL_MAX;
+            let tuned = plan(m.fmt, m.rows, m.cols, nt);
+            let (mut best, mut best_p, mut tuned_us) = (f64::MAX, tuned, f64::NAN);
+            // ks 0 is the batch kernel; the few-vector kernel splits each
+            // workgroup's columns between ks waves.
+            let kss: &[usize] = if small { &[0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 16] } else { &[0] };
+            let mut plans: Vec<Plan> = Vec::new();
+            for &ks in kss {
+                for want in 1..=n_blocks {
+                    let p = Plan::new(ks, n_blocks, want);
+                    // the batch kernel wants many slices; the few-vector kernel's
+                    // waves each want at least one block
+                    if p.slices != want || (ks > 0 && p.bps < ks) || (ks == 0 && want > 64) || plans.contains(&p) {
+                        continue;
+                    }
+                    if ks > 0 && small_lds(m.fmt, nt, ks, p.bps) * 4 > LDS_BYTES {
+                        continue;
+                    }
+                    plans.push(p);
                 }
-                let bps = n_blocks.div_ceil(want);
-                let n_slices = n_blocks.div_ceil(bps);
-                if n_slices != want {
-                    continue;
-                }
+            }
+            if !plans.contains(&tuned) {
+                plans.push(tuned);
+            }
+            for p in plans {
+                PLAN_OVERRIDE.with(|o| o.set(Some(p)));
+                let n_slices = p.slices;
                 let mut r = Rec::begin(&self.gpu, self.cb, Some(qp))?;
                 for _ in 0..REPS {
                     let dst = if n_slices == 1 { y.all() } else { part.all() };
-                    self.mm_dispatch(&mut r, m, self.s.mid.all(), dst, nt, bps, n_slices);
+                    // barriers as in a real layer: a dispatch that leaves the GPU
+                    // half idle must not hide its tail behind the next one
+                    self.mm_dispatch(&mut r, m, self.s.mid.all(), dst, nt, p);
+                    r.barrier();
                     if n_slices > 1 {
                         self.reduce(&mut r, part.all(), &y, m.rows, n_slices, nt);
+                        r.barrier();
                     }
                 }
                 let names = r.end()?.unwrap_or_default();
@@ -1762,24 +1880,36 @@ impl Model {
                 let k = self.gpu.ts_period_ns as f64 * 1e-3 / (REPS - 1) as f64;
                 let (mm, red) = (mm as f64 * k, red as f64 * k);
                 let flops = 2.0 * (m.rows * m.cols * nt) as f64;
-                best = best.min(mm + red);
+                if mm + red < best {
+                    (best, best_p) = (mm + red, p);
+                }
+                if p == tuned {
+                    tuned_us = mm + red;
+                }
                 println!(
-                    "{:<26} {:>5} {:>5}x{:<5} {:>5}{} {:>6} {:>9.1} {:>9.1} {:>8.0}",
+                    "{:<26} {:>5} {:>5}x{:<5} {:>5}{} {:>8} {:>9.1} {:>9.1} {:>8.0} {:>6.1}",
                     m.name,
                     format!("{:?}", m.fmt),
                     m.rows,
                     m.cols,
                     n_slices,
-                    if n_slices == tuned { "*" } else { " " },
-                    tiles * n_slices,
+                    if p == tuned { "*" } else { " " },
+                    format!("{}/{}", p.ks, tiles * n_slices * p.ks.max(1)),
                     mm,
                     red,
-                    flops / (mm + red) * 1e-3
+                    flops / (mm + red) * 1e-3,
+                    repack::packed_bytes(m.fmt, m.rows, m.cols) as f64 / (mm + red) * 1e-3
                 );
             }
+            PLAN_OVERRIDE.with(|o| o.set(None));
+            println!(
+                "BEST nt={nt} {:?} {}x{}: best ks={} slices={} {best:.1} us, chosen ks={} slices={} {tuned_us:.1} us",
+                m.fmt, m.rows, m.cols, best_p.ks, best_p.slices, tuned.ks, tuned.slices
+            );
             tot += best;
+            tot_tuned += tuned_us;
         }
-        println!("sum of best per matrix: {tot:.1} us per {nt}-token chunk per layer");
+        println!("sum of best per matrix: {tot:.1} us per {nt}-token chunk per layer (chosen plans: {tot_tuned:.1} us)");
         for b in [part, y] {
             self.gpu.free(b);
         }
@@ -1820,7 +1950,7 @@ impl Model {
             let bytes = repack::packed_bytes(m.fmt, m.rows, m.cols) as f64;
             let n_blocks = m.cols / repack::BLOCK;
             let tiles = m.rows.div_ceil(repack::TILE);
-            let tuned = slices_for(m.rows, m.cols, false).1;
+            let tuned = plan(m.fmt, m.rows, m.cols, 1).slices;
             for want in [1usize, 2, 3, 4, 6, 8, 12, 16] {
                 if want > n_blocks {
                     break;
@@ -1890,8 +2020,9 @@ impl Model {
                 *v = ((i as f32) * 0.7391).sin();
             }
             // The output projection only ever runs on one vector.
-            let widths: &[usize] = if m.name == self.output.name { &[1] } else { &[1, 3, 13, N_BATCH] };
-            for &n_tok in widths {
+            // Every pipeline width, and chunks narrower than their width (13 runs at 14).
+            let widths: Vec<usize> = if m.name == self.output.name { vec![1] } else { WIDTHS.iter().copied().chain([13, 31]).collect() };
+            for n_tok in widths {
                 let n_out = n_tok * m.rows;
                 let mut r = Rec::begin(&self.gpu, self.cb, None)?;
                 self.matmuls(&mut r, &[(m, x_in.all(), &y_dev)], n_tok);
@@ -2090,6 +2221,32 @@ impl Drop for Model {
         // The process owns the device for its whole life; just make sure it is idle.
         unsafe {
             let _ = self.gpu.device.device_wait_idle();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every plan covers its matrix's blocks, gives each few-vector wave at
+    /// least one block and fits the LDS, for every width and many shapes.
+    #[test]
+    fn plans_cover_and_fit() {
+        for fmt in [Fmt::Q4K, Fmt::Q6K, Fmt::Q40, Fmt::Q80] {
+            for rows in [64, 256, 512, 1024, 1536, 2048, 2560, 3072, 4096, 8192, 9216, 10240, 11008, 14336, 16384] {
+                for blocks in 1..=64 {
+                    let cols = blocks * repack::BLOCK;
+                    for &nt in &WIDTHS {
+                        let p = plan(fmt, rows, cols, nt);
+                        assert!(p.bps * p.slices >= blocks && p.bps * (p.slices - 1) < blocks, "{fmt:?} {rows}x{cols} nt={nt}: {p:?}");
+                        if p.ks > 0 {
+                            assert!(nt > 1 && nt <= SMALL_MAX && p.ks <= p.bps && p.ks <= 16, "{fmt:?} {rows}x{cols} nt={nt}: {p:?}");
+                            assert!(small_lds(fmt, nt, p.ks, p.bps) * 4 <= LDS_BYTES, "{fmt:?} {rows}x{cols} nt={nt}: {p:?}");
+                        }
+                    }
+                }
+            }
         }
     }
 }
