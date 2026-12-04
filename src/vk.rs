@@ -90,6 +90,9 @@ pub struct BufRange {
 pub enum Mem {
     /// VRAM, not host visible.
     Device,
+    /// The host-visible window of VRAM (256 MiB on a card without resizable
+    /// BAR): as fast for the GPU as `Device`, a separate heap.
+    DeviceVisible,
     /// System RAM (staging, and the GPU-visible overflow when VRAM is full).
     Host,
     /// Cached system RAM for reading results back.
@@ -182,6 +185,7 @@ impl Gpu {
         use vk::MemoryPropertyFlags as F;
         let (req, avoid) = match want {
             Mem::Device => (F::DEVICE_LOCAL, F::HOST_VISIBLE),
+            Mem::DeviceVisible => (F::DEVICE_LOCAL | F::HOST_VISIBLE, F::empty()),
             Mem::Host => (F::HOST_VISIBLE | F::HOST_COHERENT, F::DEVICE_LOCAL),
             Mem::Readback => (F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED, F::DEVICE_LOCAL),
         };
@@ -194,18 +198,26 @@ impl Gpu {
         bail!("no memory type for {:?}", req)
     }
 
-    /// Bytes of VRAM the driver says this process can still allocate.
-    pub fn vram_free(&self) -> u64 {
+    /// Bytes of VRAM the driver says this process can still allocate: in the
+    /// main heap, and in the smaller host-visible heap (0 if there is none,
+    /// e.g. with resizable BAR, where it is all one heap).
+    pub fn vram_free(&self) -> (u64, u64) {
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
         unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2) };
-        let n = p2.memory_properties.memory_heap_count as usize;
-        let heaps = p2.memory_properties.memory_heaps;
-        (0..n)
-            .filter(|&i| heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-            .max_by_key(|&i| heaps[i].size)
-            .map(|i| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
-            .unwrap_or(0)
+        let props = p2.memory_properties;
+        let n = props.memory_heap_count as usize;
+        let heaps = props.memory_heaps;
+        let free = |i: usize| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]);
+        let mut local: Vec<usize> = (0..n).filter(|&i| heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).collect();
+        local.sort_by_key(|&i| std::cmp::Reverse(heaps[i].size));
+        let main = local.first().map_or(0, |&i| free(i));
+        // the window must be reachable through a DEVICE_LOCAL | HOST_VISIBLE type
+        let types = &props.memory_types[..props.memory_type_count as usize];
+        let window = local.get(1).filter(|&&h| {
+            types.iter().any(|t| t.heap_index as usize == h && t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE))
+        });
+        (main, window.map_or(0, |&i| free(i)))
     }
 
     pub fn alloc(&self, size: u64, mem: Mem) -> Result<Buffer> {

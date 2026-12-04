@@ -14,6 +14,12 @@ pub const N_BATCH: usize = 32;
 /// Matmul pipeline widths; a chunk uses the smallest one that holds it.
 const WIDTHS: [usize; 5] = [1, 4, 8, 16, N_BATCH];
 const MAX_ATTN_SLICES: usize = 16;
+/// VRAM left free for the driver, command buffers and the desktop.
+const VRAM_HEADROOM: u64 = 64 << 20;
+/// The same for the host-visible VRAM window, which the driver also uses.
+const WINDOW_HEADROOM: u64 = 32 << 20;
+/// Kept unplanned when placing layers: norms, biases and other small tensors.
+const VRAM_SLACK: u64 = 16 << 20;
 /// Tokens that share one read of an expert's weights.
 const MOE_GROUP: usize = 4;
 
@@ -103,8 +109,11 @@ struct Layer {
     ffn_norm: Norm,
     ffn: FeedForward,
     post_ffn: Option<Norm>,
-    /// FFN weights live in system RAM; single tokens run the FFN on the CPU
-    cpu_ffn: bool,
+    /// The CPU's share of a gated FFN: the last rows of gate and up and the
+    /// matching columns of down, in system RAM. `ffn` holds the rest. A single
+    /// token computes both shares at once and sums them; a batch runs both on
+    /// the GPU.
+    cpu: Option<FeedForward>,
 }
 
 struct Kernels {
@@ -189,6 +198,9 @@ pub struct Model {
     s: Scratch,
     cb: vk::CommandBuffer,
     fence: vk::Fence,
+    /// the GPU's FFN share, submitted while the CPU computes its own
+    cb_par: vk::CommandBuffer,
+    fence_par: vk::Fence,
     /// tokens currently held in the KV cache
     pub history: Vec<u32>,
     pub prefix_cache: PrefixCache,
@@ -250,8 +262,11 @@ pub struct Timing {
     pub logits: std::time::Duration,
     pub cpu_ffn: std::time::Duration,
     pub gpu_ms: f64,
+    /// GPU time spent alongside the CPU FFN (not in `gpu_ms`)
+    pub gpu_par_ms: f64,
     pub submits: usize,
     span: Option<vk::QueryPool>,
+    span_par: Option<vk::QueryPool>,
 }
 
 pub struct LoadOptions {
@@ -267,9 +282,11 @@ struct Loader<'a> {
     g: &'a Gguf,
     staging: Buffer,
     vram_left: u64,
+    /// budget left in the host-visible VRAM window, used once the main heap is full
+    window_left: u64,
     vram_bytes: u64,
     host_bytes: u64,
-    /// while set, allocations go to CPU-cached system RAM (FFN of CPU layers)
+    /// while set, allocations go to CPU-cached system RAM (the CPU's FFN shares)
     cpu_side: bool,
     cpu_bytes: u64,
 }
@@ -287,6 +304,13 @@ impl Loader<'_> {
             && let Ok(b) = self.gpu.alloc(size, Mem::Device)
         {
             self.vram_left -= size;
+            self.vram_bytes += size;
+            return Ok(b);
+        }
+        if size <= self.window_left
+            && let Ok(b) = self.gpu.alloc(size, Mem::DeviceVisible)
+        {
+            self.window_left -= size;
             self.vram_bytes += size;
             return Ok(b);
         }
@@ -356,6 +380,42 @@ impl Loader<'_> {
         self.pack(name, fmt, cols, &data, rows, perm)
     }
 
+    /// A gated FFN whose last `cpu_ff` hidden units go to system RAM for the
+    /// CPU: rows of gate and up, and the matching 256-column blocks of down.
+    fn gated_split(&mut self, il: usize, e: usize, ff: usize, cpu_ff: usize) -> Result<(FeedForward, Option<FeedForward>)> {
+        let n = |s: &str| format!("blk.{il}.{s}.weight");
+        if cpu_ff == 0 {
+            let f = FeedForward::Gated { gate: self.matrix(&n("ffn_gate"), e, ff, None)?, up: self.matrix(&n("ffn_up"), e, ff, None)?, down: self.matrix(&n("ffn_down"), ff, e, None)? };
+            return Ok((f, None));
+        }
+        ensure!(cpu_ff < ff && cpu_ff.is_multiple_of(repack::BLOCK), "CPU share of {cpu_ff} hidden units out of {ff}");
+        let gpu_ff = ff - cpu_ff;
+        // gate and up: a split by rows, each row is contiguous
+        let rows = |me: &mut Self, s: &str| -> Result<[Matrix; 2]> {
+            let name = n(s);
+            let (fmt, data) = me.quantized(&name, e, ff)?;
+            let (g, c) = data.split_at(gpu_ff * (data.len() / ff));
+            let gm = me.pack(&format!("{name}[gpu]"), fmt, e, g, gpu_ff, None)?;
+            me.cpu_side = true;
+            let cm = me.pack(&format!("{name}[cpu]"), fmt, e, c, cpu_ff, None);
+            me.cpu_side = false;
+            Ok([gm, cm?])
+        };
+        let [gate_g, gate_c] = rows(self, "ffn_gate")?;
+        let [up_g, up_c] = rows(self, "ffn_up")?;
+        // down: a split by columns, i.e. a byte range of every row
+        let name = n("ffn_down");
+        let (fmt, data) = self.quantized(&name, ff, e)?;
+        let rb = data.len() / e;
+        let cut = rb / (ff / repack::BLOCK) * (gpu_ff / repack::BLOCK);
+        let (g, c): (Vec<u8>, Vec<u8>) = (data.chunks_exact(rb).flat_map(|r| &r[..cut]).copied().collect(), data.chunks_exact(rb).flat_map(|r| &r[cut..]).copied().collect());
+        let down_g = self.pack(&format!("{name}[gpu]"), fmt, gpu_ff, &g, e, None)?;
+        self.cpu_side = true;
+        let down_c = self.pack(&format!("{name}[cpu]"), fmt, cpu_ff, &c, e, None);
+        self.cpu_side = false;
+        Ok((FeedForward::Gated { gate: gate_g, up: up_g, down: down_g }, Some(FeedForward::Gated { gate: gate_c, up: up_c, down: down_c? })))
+    }
+
     fn experts(&mut self, name: &str, cols: usize, rows: usize, n: usize) -> Result<Experts> {
         let t = self.info(name)?;
         ensure!(t.dims == [cols as u64, rows as u64, n as u64], "{name}: shape {:?}", t.dims);
@@ -405,6 +465,18 @@ fn end_segment(
     timing: &mut Timing,
     profile: &mut Option<(vk::QueryPool, BTreeMap<&'static str, f64>)>,
 ) -> Result<()> {
+    end_segment_then(r, fence, None, timing, profile)
+}
+
+/// `end_segment`, also submitting `then` (a recorded command buffer and its
+/// fence) right behind the segment, without waiting for it.
+fn end_segment_then(
+    r: Rec,
+    fence: vk::Fence,
+    then: Option<(vk::CommandBuffer, vk::Fence)>,
+    timing: &mut Timing,
+    profile: &mut Option<(vk::QueryPool, BTreeMap<&'static str, f64>)>,
+) -> Result<()> {
     let (gpu, cb) = (r.gpu, r.cb);
     if let Some(qp) = timing.span {
         unsafe { gpu.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 1) };
@@ -412,6 +484,9 @@ fn end_segment(
     let names = r.end()?;
     let t_wait = std::time::Instant::now();
     gpu.submit(cb, fence)?;
+    if let Some((cb2, fence2)) = then {
+        gpu.submit(cb2, fence2)?;
+    }
     gpu.wait(fence)?;
     timing.wait += t_wait.elapsed();
     if let Some(qp) = timing.span {
@@ -523,14 +598,15 @@ impl Model {
             qsplit: optional(hp.attn_gate, "qsplit", spv!("qsplit"), 3, &[])?,
         };
 
-        let free = gpu.vram_free();
-        // Leave headroom for the driver, command buffers and the desktop.
-        let mut budget = free.saturating_sub(128 << 20);
+        let (free, free_window) = gpu.vram_free();
+        let mut budget = free.saturating_sub(VRAM_HEADROOM);
+        let mut window = free_window.saturating_sub(WINDOW_HEADROOM);
         if let Some(l) = opts.vram_limit_mib {
             budget = budget.min(l << 20);
+            window = window.min((l << 20) - budget);
         }
         let staging = gpu.alloc(64 << 20, Mem::Host)?;
-        let mut ld = Loader { gpu: &gpu, g: &gguf, staging, vram_left: budget, vram_bytes: 0, host_bytes: 0, cpu_side: false, cpu_bytes: 0 };
+        let mut ld = Loader { gpu: &gpu, g: &gguf, staging, vram_left: budget, window_left: window, vram_bytes: 0, host_bytes: 0, cpu_side: false, cpu_bytes: 0 };
 
         // Hot buffers first so they always land in VRAM when anything does.
         let nb = N_BATCH;
@@ -555,10 +631,20 @@ impl Model {
         let (cd, vd, nvh) = ssm.map_or((1, 1, 1), |m| (m.conv_dim(), m.value_dim(), m.nv));
         let qkv_part = part(q_rows, e) + 2 * part(kw, e);
         let delta_part = if ssm.is_some() { part(cd, e) + part(vd, e) + 2 * part(nvh, e) } else { 0 };
+        // Whether a gated FFN may be split between GPU and CPU (see `cpu_ff`).
+        let splittable = !opts.gpu_only
+            && !gguf.tensors.iter().any(|t| t.ty == GgmlType::Q8_0)
+            && matches!(hp.ffn, Ffn::SiluGate | Ffn::GeluGate)
+            && ff.is_multiple_of(repack::BLOCK)
+            && crate::cpu::available();
+        let gated_part = |rows: usize| (2 * part(rows, e)).max(part(e, rows));
         let ffn_part = match hp.ffn {
             Ffn::Experts { .. } => 0,
             Ffn::FusedGate => part(up_w, e).max(part(e, ff)),
-            _ => (2 * part(ff, e)).max(part(e, ff)),
+            // a share of a split FFN may be cut into more slices than the whole,
+            // and adds one slice for the other share's sum
+            _ if splittable => (repack::BLOCK..=ff).step_by(repack::BLOCK).map(gated_part).max().unwrap_or(0) + N_BATCH * e,
+            _ => gated_part(ff),
         };
         let part_len = [MAX_ATTN_SLICES * N_BATCH * qw, qkv_part, part(e, qw.max(vd)), ffn_part, delta_part].into_iter().max().unwrap_or(0);
 
@@ -598,6 +684,7 @@ impl Model {
             dbeta: f(&mut ld, nb * nvh)?,
             hidden_rb: gpu.alloc((nb * e * 4) as u64, Mem::Readback)?,
         };
+        let mut marks = vec![("scratch", ld.vram_bytes)];
         let kv_bytes = (nkv * n_ctx * hd * 2) as u64;
         let mut caches = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
@@ -606,14 +693,18 @@ impl Model {
 
         // The output projection runs once per token on the biggest matrix: keep it in VRAM.
         let out_name = if gguf.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
+        marks.push(("kv cache", ld.vram_bytes));
         let output = ld.matrix(out_name, e, hp.n_vocab, None)?;
+        marks.push(("output", ld.vram_bytes));
         let out_norm = ld.norm("output_norm", e)?;
         let mut layers = Vec::with_capacity(hp.n_layer);
-        // What does not fit in VRAM: move the FFN of the last layers to system
-        // RAM, where the CPU reads it ~3x faster than the GPU can over PCIe.
-        // Attention weights and the KV cache stay on the GPU.
-        let cpu_ffn = {
-            let gated = !opts.gpu_only && !gguf.tensors.iter().any(|t| t.ty == GgmlType::Q8_0) && matches!(hp.ffn, Ffn::SiluGate | Ffn::GeluGate) && crate::cpu::available();
+        // What does not fit in VRAM goes to system RAM as a share of every gated
+        // FFN: the CPU computes its share of a layer while the GPU computes the
+        // rest, so the GPU's FFN time hides under the CPU's (the CPU reads DDR4
+        // ~3x faster than the GPU can over PCIe). Attention weights and the KV
+        // cache stay on the GPU. Entries are hidden units per layer, in 256s.
+        let cpu_ff: Vec<usize> = {
+            let gated = splittable;
             let size = |t: &TensorInfo| match (Fmt::from_type(t.ty), t.dims.as_slice()) {
                 (Ok(f), &[c, r]) => repack::packed_bytes(f, r as usize, c as usize) as u64,
                 _ => t.n_bytes() as u64,
@@ -632,15 +723,25 @@ impl Model {
                     attn[il] += size(t);
                 }
             }
-            let mut need: u64 = attn.iter().chain(&ffn).sum();
-            let room = ld.vram_left.saturating_sub(32 << 20);
-            let mut cpu = vec![false; hp.n_layer];
-            for il in (0..hp.n_layer).rev() {
-                if need <= room || ffn[il] == 0 {
-                    break;
+            let need: u64 = attn.iter().chain(&ffn).sum();
+            let room = (ld.vram_left + ld.window_left).saturating_sub(VRAM_SLACK);
+            let units = ff / repack::BLOCK;
+            let mut cpu = vec![0usize; hp.n_layer];
+            if need > room && gated && units > 1 {
+                // the same fraction of each layer, rounded up to whole blocks;
+                // a layer keeps at least one block on the GPU
+                let total: u64 = ffn.iter().sum();
+                let frac = (need - room) as f64 / total as f64;
+                let mut over = need - room;
+                for il in (0..hp.n_layer).rev() {
+                    if over == 0 {
+                        break;
+                    }
+                    let per_unit = ffn[il] / units as u64;
+                    let k = ((frac * units as f64).ceil() as usize).min(units - 1).min(over.div_ceil(per_unit) as usize);
+                    cpu[il] = k * repack::BLOCK;
+                    over = over.saturating_sub(k as u64 * per_unit);
                 }
-                cpu[il] = true;
-                need -= ffn[il];
             }
             cpu
         };
@@ -722,15 +823,11 @@ impl Model {
                 })
             };
             let gemma = hp.family == Family::Gemma3;
+            let mut cpu_share = None;
             let ffn = match hp.ffn {
                 Ffn::SiluGate | Ffn::GeluGate => {
-                    ld.cpu_side = cpu_ffn[il];
-                    let f = FeedForward::Gated {
-                        gate: ld.matrix(&n("ffn_gate"), e, ff, None)?,
-                        up: ld.matrix(&n("ffn_up"), e, ff, None)?,
-                        down: ld.matrix(&n("ffn_down"), ff, e, None)?,
-                    };
-                    ld.cpu_side = false;
+                    let (f, c) = ld.gated_split(il, e, ff, cpu_ff[il])?;
+                    cpu_share = c;
                     f
                 }
                 Ffn::ReluSquared | Ffn::FusedGate => FeedForward::Plain {
@@ -751,7 +848,7 @@ impl Model {
                 ffn_norm: ld.norm(&blk(if hp.family == Family::Qwen35 { "post_attention_norm" } else { "ffn_norm" }), e)?,
                 ffn,
                 post_ffn: if gemma { Some(ld.norm(&blk("post_ffw_norm"), e)?) } else { None },
-                cpu_ffn: cpu_ffn[il],
+                cpu: cpu_share,
             });
         }
         let embd = {
@@ -762,12 +859,23 @@ impl Model {
             let bytes = hp.ssm.map_or(4, |m| (m.nv * m.dk * m.dv).max(m.conv_dim() * (m.conv_k - 1)) * 4);
             ld.put(&vec![0u8; bytes])?
         };
+        marks.push(("layers", ld.vram_bytes));
+        if std::env::var_os("VULCAN_VRAM_REPORT").is_some() {
+            let mut prev = 0;
+            let parts: Vec<String> = marks.iter().map(|&(k, v)| (k, v - std::mem::replace(&mut prev, v))).map(|(k, v)| format!("{k} {:.1}", v as f64 / 1048576.0)).collect();
+            let mib = |b: u64| b as f64 / 1048576.0;
+            eprintln!(
+                "vram MiB: driver free {:.1} + window {:.1}, budget {:.1} + {:.1}, used {:.1} = {}, unused {:.1} + {:.1}",
+                mib(free), mib(free_window), mib(budget), mib(window), mib(ld.vram_bytes), parts.join(" + "), mib(ld.vram_left), mib(ld.window_left)
+            );
+        }
         let (vram_bytes, host_bytes, cpu_bytes, staging) = (ld.vram_bytes, ld.host_bytes, ld.cpu_bytes, ld.staging);
-        let cpu_layers = layers.iter().filter(|l| l.cpu_ffn).count();
+        let cpu_layers = layers.iter().filter(|l| l.cpu.is_some()).count();
         gpu.free(staging);
 
         let cb = gpu.cmdbuf()?;
         let fence = gpu.fence()?;
+        let (cb_par, fence_par) = (gpu.cmdbuf()?, gpu.fence()?);
         Ok(Self {
             gpu,
             hp,
@@ -782,6 +890,8 @@ impl Model {
             s,
             cb,
             fence,
+            cb_par,
+            fence_par,
             history: Vec::new(),
             prefix_cache: PrefixCache::default(),
             zeros,
@@ -954,7 +1064,7 @@ impl Model {
 
     /// Start collecting `timing` (resets it).
     pub fn enable_timing(&mut self) -> Result<()> {
-        self.timing = Timing { span: Some(self.gpu.query_pool()?), ..Default::default() };
+        self.timing = Timing { span: Some(self.gpu.query_pool()?), span_par: Some(self.gpu.query_pool()?), ..Default::default() };
         Ok(())
     }
 
@@ -1164,9 +1274,16 @@ impl Model {
     /// One matmul whose partial sums are left unreduced for `add_norm`.
     /// Returns (partials, slice count); ends with a barrier.
     fn matmul_partial(&self, r: &mut Rec, m: &Matrix, x: BufRange, n_tok: usize) -> (BufRange, usize) {
+        let dst = if slices_for(m.rows, m.cols, n_tok > 1).1 == 1 { self.s.tmp.all() } else { self.s.part.all() };
+        (dst, self.matmul_into(r, m, x, n_tok, dst))
+    }
+
+    /// One matmul whose partial sums go to `dst`, one slice after another.
+    /// Returns the slice count; ends with a barrier.
+    fn matmul_into(&self, r: &mut Rec, m: &Matrix, x: BufRange, n_tok: usize, dst: BufRange) -> usize {
         let width = WIDTHS.iter().position(|&w| w >= n_tok).expect("chunk larger than N_BATCH");
         let (bps, n_slices) = slices_for(m.rows, m.cols, n_tok > 1);
-        let dst = if n_slices == 1 { self.s.tmp.all() } else { self.s.part.all() };
+        debug_assert!(dst.len >= (n_slices * n_tok * m.rows * 4) as u64);
         debug_assert!(x.len >= (WIDTHS[width] * m.cols * 4) as u64);
         r.dispatch(
             &self.k.matmul[m.fmt as usize][width],
@@ -1175,7 +1292,7 @@ impl Model {
             [m.rows.div_ceil(repack::TILE) as u32, n_slices as u32, 1],
         );
         r.barrier();
-        (dst, n_slices)
+        n_slices
     }
 
     /// h += residual_scale * sum(part slices); hn = norm(h). Ends with a barrier.
@@ -1240,6 +1357,19 @@ impl Model {
         }
     }
 
+    /// A gated FFN (or one share of it) on `s.hn`, its down projection's
+    /// partial sums left in `dst`. Returns their slice count.
+    fn gated_into(&self, r: &mut Rec, ffn: &FeedForward, n: usize, dst: BufRange) -> usize {
+        let FeedForward::Gated { gate, up, down } = ffn else { unreachable!("not a gated FFN") };
+        let s = &self.s;
+        let hn = s.hn.all();
+        self.matmuls(r, &[(gate, hn, &s.gate), (up, hn, &s.up)], n);
+        let mode = if self.hp.ffn == Ffn::GeluGate { 3 } else { 1 };
+        self.elt(r, mode, &s.gate, &s.up, &s.mid, n * gate.rows, (0, 0.0));
+        r.barrier();
+        self.matmul_into(r, down, s.mid.all(), n, dst)
+    }
+
     /// Feed-forward network on `s.hn`. Returns the output as unreduced
     /// partial sums (see `matmul_partial`).
     fn feed_forward(&self, r: &mut Rec, ffn: &FeedForward, n: usize) -> (BufRange, usize) {
@@ -1248,12 +1378,9 @@ impl Model {
         let none = (0, 0.0);
         let hn = s.hn.all();
         match ffn {
-            FeedForward::Gated { gate, up, down } => {
-                self.matmuls(r, &[(gate, hn, &s.gate), (up, hn, &s.up)], n);
-                let mode = if self.hp.ffn == Ffn::GeluGate { 3 } else { 1 };
-                self.elt(r, mode, &s.gate, &s.up, &s.mid, n * ff, none);
-                r.barrier();
-                self.matmul_partial(r, down, s.mid.all(), n)
+            FeedForward::Gated { down, .. } => {
+                let dst = if slices_for(down.rows, down.cols, n > 1).1 == 1 { s.tmp.all() } else { s.part.all() };
+                (dst, self.gated_into(r, ffn, n, dst))
             }
             FeedForward::Plain { up, down } => {
                 self.matmuls(r, &[(up, hn, &s.up)], n);
@@ -1427,21 +1554,62 @@ impl Model {
                 self.add_norm(&mut r, p, &l.ffn_norm, n);
             }
 
-            let ffn_out = if l.cpu_ffn && n == 1 {
-                // hand the normed activations to the CPU, run its FFN, and resume
-                r.copy(s.hn.all(), s.cpu_x.all(), (e * 4) as u64);
-                end_segment(r, self.fence, &mut self.timing, &mut self.profile)?;
-                let t_cpu = std::time::Instant::now();
-                let x = unsafe { std::slice::from_raw_parts(s.cpu_x.ptr as *const f32, e) };
-                let mut y = vec![0f32; e];
-                cpu_ffn(&l.ffn, hp.ffn, x, &mut y);
-                unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), s.cpu_y.ptr as *mut f32, e) };
-                self.timing.cpu_ffn += t_cpu.elapsed();
-                r = begin_segment(&self.gpu, self.cb, prof_qp, self.timing.span)?;
-                r.copy(s.cpu_y.all(), s.tmp.all(), (e * 4) as u64);
-                (s.tmp.all(), 1)
-            } else {
-                self.feed_forward(&mut r, &l.ffn, n)
+            let ffn_out = match &l.cpu {
+                Some(cpu) if n == 1 => {
+                    // hand the normed activations to the CPU, then compute the
+                    // GPU's share alongside the CPU's and add both partials
+                    r.copy(s.hn.all(), s.cpu_x.all(), (e * 4) as u64);
+                    let n_gpu = if self.profile.is_some() {
+                        // profiled: one segment at a time, so kernel times stay exact
+                        end_segment(r, self.fence, &mut self.timing, &mut self.profile)?;
+                        let mut rp = begin_segment(&self.gpu, self.cb_par, prof_qp, None)?;
+                        let k = self.gated_into(&mut rp, &l.ffn, 1, s.part.all());
+                        end_segment(rp, self.fence_par, &mut self.timing, &mut self.profile)?;
+                        k
+                    } else {
+                        // the GPU share is queued right behind this segment (its
+                        // barriers cover later submissions), so the GPU goes on
+                        // while the CPU computes
+                        let span = self.timing.span_par;
+                        let mut rp = begin_segment(&self.gpu, self.cb_par, None, span)?;
+                        let k = self.gated_into(&mut rp, &l.ffn, 1, s.part.all());
+                        if let Some(qp) = span {
+                            unsafe { self.gpu.device.cmd_write_timestamp(self.cb_par, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 1) };
+                        }
+                        rp.end()?;
+                        end_segment_then(r, self.fence, Some((self.cb_par, self.fence_par)), &mut self.timing, &mut self.profile)?;
+                        k
+                    };
+                    let t_cpu = std::time::Instant::now();
+                    let x = unsafe { std::slice::from_raw_parts(s.cpu_x.ptr as *const f32, e) };
+                    let mut y = vec![0f32; e];
+                    cpu_ffn(cpu, hp.ffn, x, &mut y);
+                    unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), s.cpu_y.ptr as *mut f32, e) };
+                    self.timing.cpu_ffn += t_cpu.elapsed();
+                    if self.profile.is_none() {
+                        let t_wait = std::time::Instant::now();
+                        self.gpu.wait(self.fence_par)?;
+                        self.timing.wait += t_wait.elapsed();
+                        if let Some(qp) = self.timing.span_par {
+                            let ts = self.gpu.timestamps(qp, 2)?;
+                            self.timing.gpu_par_ms += (ts[1] - ts[0]) as f64 * self.gpu.ts_period_ns as f64 * 1e-6;
+                        }
+                    }
+                    r = begin_segment(&self.gpu, self.cb, prof_qp, self.timing.span)?;
+                    r.copy(s.cpu_y.all(), s.part.at((n_gpu * e * 4) as u64), (e * 4) as u64);
+                    (s.part.all(), n_gpu + 1)
+                }
+                Some(cpu) => {
+                    // a batch runs both shares on the GPU, the CPU's read over PCIe;
+                    // the first share's sum waits in tmp while the second uses part
+                    let k = self.gated_into(&mut r, &l.ffn, n, s.part.all());
+                    self.reduce(&mut r, s.part.all(), &s.tmp, e, k, n);
+                    r.barrier();
+                    let k = self.gated_into(&mut r, cpu, n, s.part.all());
+                    r.copy(s.tmp.all(), s.part.at((k * n * e * 4) as u64), (n * e * 4) as u64);
+                    (s.part.all(), k + 1)
+                }
+                None => self.feed_forward(&mut r, &l.ffn, n),
             };
             // the next layer's attention norm, or the output norm after the last layer
             let next = self.layers.get(il + 1).map_or(&self.out_norm, |l| &l.attn_norm);
@@ -1614,8 +1782,114 @@ impl Model {
         }
         if crate::cpu::available() {
             worst = worst.max(self.selftest_cpu()?);
+            worst = worst.max(self.selftest_split()?);
         }
         Ok(worst)
+    }
+
+    /// The first layer whose FFN is split between GPU and CPU, run as a single
+    /// token (GPU share + CPU share) and as a batch (both shares on the GPU),
+    /// against the whole FFN computed from the file's tensors in f64.
+    /// `VULCAN_SPLIT_ALL=1` checks every split layer instead (slow).
+    fn selftest_split(&mut self) -> Result<f32> {
+        let Some(first) = self.layers.iter().position(|l| l.cpu.is_some()) else { return Ok(0.0) };
+        let all = std::env::var_os("VULCAN_SPLIT_ALL").is_some();
+        let mut worst = 0f32;
+        for il in first..self.layers.len() {
+            if self.layers[il].cpu.is_some() && (all || il == first) {
+                worst = worst.max(self.selftest_split_layer(il)?);
+            }
+        }
+        Ok(worst)
+    }
+
+    fn selftest_split_layer(&mut self, il: usize) -> Result<f32> {
+        let (e, ff) = (self.hp.n_embd, self.hp.n_ff);
+        let gelu = self.hp.ffn == Ffn::GeluGate;
+        // a batch wide enough for the 32-token kernel and its slicing
+        const N: usize = 21;
+        let x: Vec<f32> = (0..N * e).map(|i| (i as f32 * 0.7391).sin()).collect();
+        // reference: act(gate x) * (up x), then down
+        let tensor = |s: &str| self.gguf.tensor(&format!("blk.{il}.{s}.weight")).cloned().context("missing tensor");
+        let (tg, tu, td) = (tensor("ffn_gate")?, tensor("ffn_up")?, tensor("ffn_down")?);
+        let rows = |t: &TensorInfo, n_rows: usize, xs: &[Vec<f64>]| -> Result<Vec<Vec<f64>>> {
+            let data = self.gguf.data(t);
+            let rb = data.len() / n_rows;
+            let mut row = vec![0f32; xs[0].len()];
+            let mut out = vec![vec![0f64; n_rows]; xs.len()];
+            for r in 0..n_rows {
+                repack::dequantize_row(t.ty, &data[r * rb..(r + 1) * rb], &mut row)?;
+                for (o, xv) in out.iter_mut().zip(xs) {
+                    o[r] = row.iter().zip(xv).map(|(&a, &b)| a as f64 * b).sum();
+                }
+            }
+            Ok(out)
+        };
+        let xs: Vec<Vec<f64>> = x.chunks(e).map(|c| c.iter().map(|&v| v as f64).collect()).collect();
+        let (g, u) = (rows(&tg, ff, &xs)?, rows(&tu, ff, &xs)?);
+        let mid: Vec<Vec<f64>> = g
+            .iter()
+            .zip(&u)
+            .map(|(g, u)| {
+                g.iter()
+                    .zip(u)
+                    .map(|(&a, &b)| if gelu { 0.5 * a * (1.0 + (0.797_884_560_8 * a * (1.0 + 0.044715 * a * a)).tanh()) * b } else { a / (1.0 + (-a).exp()) * b })
+                    .collect()
+            })
+            .collect();
+        let want = rows(&td, e, &mid)?;
+        let err = |got: &[f32], want: &[Vec<f64>]| {
+            let (mut err, mut norm) = (0f64, 0f64);
+            for (t, w) in want.iter().enumerate() {
+                for (i, &v) in w.iter().enumerate() {
+                    err += (got[t * e + i] as f64 - v).powi(2);
+                    norm += v * v;
+                }
+            }
+            (err / norm).sqrt() as f32
+        };
+
+        let x_in = self.gpu.alloc((N_BATCH * e * 4) as u64, Mem::Host)?;
+        let y_out = self.gpu.alloc((N_BATCH * e * 4) as u64, Mem::Host)?;
+        unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), x_in.ptr as *mut f32, N * e) };
+        let l = &self.layers[il];
+        let cpu = l.cpu.as_ref().expect("split layer");
+        let s = &self.s;
+        let run = |n: usize, both_on_gpu: bool| -> Result<Vec<f32>> {
+            let mut r = Rec::begin(&self.gpu, self.cb, None)?;
+            r.copy(x_in.all(), s.hn.all(), (n * e * 4) as u64);
+            let k = self.gated_into(&mut r, &l.ffn, n, s.part.all());
+            let k = if both_on_gpu {
+                self.reduce(&mut r, s.part.all(), &s.tmp, e, k, n);
+                r.barrier();
+                let k2 = self.gated_into(&mut r, cpu, n, s.part.all());
+                r.copy(s.tmp.all(), s.part.at((k2 * n * e * 4) as u64), (n * e * 4) as u64);
+                k2 + 1
+            } else {
+                k
+            };
+            self.reduce(&mut r, s.part.all(), &s.tmp, e, k, n);
+            r.barrier();
+            r.copy(s.tmp.all(), y_out.all(), (n * e * 4) as u64);
+            r.end()?;
+            self.gpu.submit(self.cb, self.fence)?;
+            self.gpu.wait(self.fence)?;
+            let mut y = unsafe { std::slice::from_raw_parts(y_out.ptr as *const f32, n * e) }.to_vec();
+            if !both_on_gpu {
+                let mut c = vec![0f32; e];
+                cpu_ffn(cpu, self.hp.ffn, &x[..e], &mut c);
+                y.iter_mut().zip(&c).for_each(|(a, b)| *a += b);
+            }
+            Ok(y)
+        };
+        let one = err(&run(1, false)?, &want[..1]);
+        let batch = err(&run(N, true)?, &want);
+        for b in [x_in, y_out] {
+            self.gpu.free(b);
+        }
+        let FeedForward::Gated { gate, .. } = &cpu else { unreachable!() };
+        println!("split ffn of layer {il} ({} of {ff} hidden units on the CPU): rel err {one:.2e} one token, {batch:.2e} batch of {N}", gate.rows);
+        Ok(one.max(batch))
     }
 
     /// The CPU kernel against the reference decoder, on every matrix of layer 0
