@@ -54,11 +54,18 @@ impl Sampler {
                 }
             }
         }
+        if self.p.temperature <= 0.0 {
+            // the highest logit, the lowest id among equals
+            let mut best = 0;
+            for (i, l) in logits.iter().enumerate() {
+                if l.total_cmp(&logits[best]).is_gt() {
+                    best = i;
+                }
+            }
+            return best as u32;
+        }
         let desc = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
         let mut c: Vec<(f32, u32)> = logits.iter().enumerate().map(|(i, &l)| (l, i as u32)).collect();
-        if self.p.temperature <= 0.0 {
-            return c.iter().min_by(|a, b| desc(a, b)).map_or(0, |x| x.1);
-        }
         let k = if self.p.top_k == 0 { c.len() } else { self.p.top_k.min(c.len()) };
         if k < c.len() {
             c.select_nth_unstable_by(k - 1, desc);

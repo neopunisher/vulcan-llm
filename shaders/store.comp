@@ -3,15 +3,22 @@
 //  mode 0: rotate Q in place (dst aliases src)
 //  mode 1: rotate K, pack to f16 into the tiled K cache
 //  mode 2: pack V to f16 into the V cache
+// A token's cache position is where flash.comp maps its own (last visible)
+// logical position through the token's gaps: pos0 + t unless the gaps place
+// it elsewhere (branches, or a sequence's slot when several are batched).
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) buffer S { float src[]; };
 layout(set = 0, binding = 1) readonly buffer T { vec2 cs[]; }; // [tok][n_rot] (cos, sin)
 layout(set = 0, binding = 2) buffer D { uint dst[]; };
+layout(set = 0, binding = 3) readonly buffer G { uvec4 gap[]; };
 layout(push_constant) uniform P { uint mode; uint n_heads; uint hd; uint pos0; uint n_ctx; uint n_rot; };
 void main() {
     uint h = gl_WorkGroupID.x;
     uint t = gl_WorkGroupID.y;
-    uint pos = pos0 + t;
+    uvec4 g = gap[t];
+    uint pos = pos0 + t - g.y - g.w; // logical position (wrapping arithmetic)
+    pos += pos >= g.x ? g.y : 0u;
+    pos += pos >= g.z ? g.w : 0u;
     uint half_d = hd / 2u;
     for (uint p = gl_LocalInvocationID.x; p < half_d; p += 64u) {
         uint i = (t * n_heads + h) * hd + 2u * p;

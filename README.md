@@ -23,7 +23,7 @@ A model argument is a GGUF path or part of a file name in `$VULCAN_MODELS`
 | Command | Does |
 |---------|------|
 | `run <model> [prompt]` | one answer, or a chat when no prompt is given (`--raw`, `--temp`, `-n`, `--seed`) |
-| `serve <model>` | HTTP API (default `127.0.0.1:11434`, `--addr`): Ollama-style `/api/generate`, `/api/chat`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, and OpenAI-style `/v1/chat/completions` (streamed or not), `/v1/models`, `/health` as llama-server serves them. `<model>` loads at start under `--alias`; every other GGUF in its folder (or `$VULCAN_MODELS`) is listed by lower-case file name and swapped in when a request names it, one resident at a time |
+| `serve <model>` | HTTP API (default `127.0.0.1:11434`, `--addr`): Ollama-style `/api/generate`, `/api/chat`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, and OpenAI-style `/v1/chat/completions` (streamed or not), `/v1/models`, `/health` as llama-server serves them. `<model>` loads at start under `--alias`; every other GGUF in its folder (or `$VULCAN_MODELS`) is listed by lower-case file name and swapped in when a request names it, one resident at a time. Generations run side by side, decoded as one batch (`--parallel`, see Design) |
 | `bench <model>` | prompt and generation speed (`--profile` for GPU time per kernel) |
 | `matbench <model>` | single-token matmul bandwidth per matrix and slice count (`--batch`: the 32-token prompt kernel, in GFLOPS) |
 | `selftest <model>` | GPU matrix kernels against a CPU reference decoder |
@@ -46,7 +46,9 @@ of VRAM, a separate heap that RADV reports beside the main one.
 
 ## Status (`/.well-known/llm-upstream-status`)
 
-Requests that need the model queue first come, first served. `GET
+Requests that need the model queue first come, first served. Generations on
+the resident model run together, up to `--parallel`; a decision request or a
+model swap waits for them and runs alone. `GET
 /.well-known/llm-upstream-status` reports, without waiting on a running
 generation, the running and waiting requests (id, kind, endpoint, model,
 state), the resident model, the one loading, the models on disk, and the
@@ -125,6 +127,22 @@ Other numbers, no llama.cpp comparison (it cannot load these):
   1e-5. It is prefill-bound: the gain is from evaluating fewer, unpadded tokens.
 - Prefix cache: a 1048-token chat prompt that comes back after a different one
   costs 0.8 s instead of 4.3 s (1047 tokens restored from system RAM).
+- Concurrent requests (`serve -c 8192`, streamed `/v1/chat/completions`,
+  greedy, 128 tokens each, prompts of 116–532 tokens seen before):
+
+  | streams | Llama 3.2 3B: total tok/s | per stream | kev 0.8B: total tok/s | per stream |
+  |---:|---:|---:|---:|---:|
+  | 1 | 59 | 59 | 118 | 119 |
+  | 2 | 85 | 43 | 202 | 102 |
+  | 4 | 151 | 39 | 313 | 81 |
+  | 8 | 216 | 28 | 430 | 55 |
+
+  One request at a time (before) gave 58 and 92–108 tok/s in total at every
+  count. Every stream's text matches the same prompt run alone. Four new
+  (uncached) prompts at once: Llama first tokens after 0.3/1.0/2.0/3.3 s
+  (was 0.3/3.1/6.2/9.7), all done in 6.6 s (was 12.0); kev 0.13–1.2 s (was
+  up to 4.4), done in 2.8 s (was 5.5). Prompts are still evaluated one at a
+  time, and the other streams pause while one is.
 
 ## Supported
 
@@ -162,12 +180,29 @@ Anything else is rejected at load time with the reason.
   use it as a tree: evidence, then each question's stem, then its option
   rotations (`Model::eval_tree`). Only the option codes' output rows are
   needed, so their logits are dot products on the CPU.
+- **Batched decoding across requests.** Generation reads every weight once
+  per token whatever the batch, so concurrent streams are decoded as one
+  batch: each step evaluates one token per stream (`Model::eval_step`), and 4
+  tokens cost about what 1 does (Llama 3B: 23 vs 16 ms; kev: 12 vs 8 ms). The
+  KV cache is split into sequence slots: slot 0 starts at position 0 and may
+  use the whole cache when alone; slot s ≥ 1 owns the `ctx/parallel`
+  positions ending s−1 slots below the top. A token reaches its slot through
+  the branch gaps (the first gap jumps to the slot, the second sets the causal
+  count), so flash attention needs no change; the KV store maps the token's
+  own position the same way. Hybrid models keep one recurrent state per slot.
+  A new request's prompt is evaluated on its own in a free slot (the one
+  holding the longest part of it), then joins the batch; each stream samples
+  with its own parameters, on its own core. A stream alone in slot 0 takes the
+  single-token path unchanged.
 - **Prefix cache.** When a request is about to drop 128 or more cached tokens,
   the KV cache for them is first copied to system RAM; a later prompt that
   shares at least 16 more tokens with a saved prefix than with the live cache
-  gets it copied back over PCIe (tens of ms per 1000 tokens) instead of
-  prefilling it. Least recently used snapshots go first. Not for hybrid
-  (recurrent) models, whose state cannot be truncated.
+  gets it copied back over PCIe (tens of ms per 1000 tokens) into whichever
+  slot it runs in, instead of prefilling it. Least recently used snapshots go
+  first. A hybrid (recurrent) model's state cannot be truncated, so its
+  snapshots also hold the recurrent state and are restored only whole; each
+  prompt saves one just before its last token, where a repeat (or a chat's
+  next turn) starts.
 - **Fused residual + norm** (`shaders/addnorm.comp`): the sliced matmul's
   partial sums, the residual add and the next RMSNorm/LayerNorm in one
   dispatch, since each barrier-separated stage costs the GPU ~10 µs of idle.
@@ -176,7 +211,12 @@ Anything else is rejected at load time with the reason.
 
 - No tool calls or JSON-schema output (llama-server without `--jinja` has neither).
 
-- One request at a time (first come, first served; no batching across requests), one model resident at a time. Swapping costs the load
+- Generations run side by side up to `--parallel` (default one per 1024
+  positions of `-c`, at most 8). Beside a stream in slot 0, each gets
+  `ctx/parallel` positions and stops with `length` when they are full; a prompt
+  too long for one waits for slot 0. A new prompt is evaluated while the
+  others pause. Decisions run alone. One model is resident at a time. Swapping
+  costs the load
   time: 2–6 s from the page cache, disk speed otherwise (~20 s per 2 GB from
   the USB Seagate).
 - The server has no authentication. It rejects browser requests from non-local

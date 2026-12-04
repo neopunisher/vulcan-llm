@@ -22,6 +22,8 @@ const WINDOW_HEADROOM: u64 = 32 << 20;
 const VRAM_SLACK: u64 = 16 << 20;
 /// Tokens that share one read of an expert's weights.
 const MOE_GROUP: usize = 4;
+/// Most sequence slots (streams decoded together); each adds a row of logits.
+pub const MAX_SLOTS: usize = 16;
 
 macro_rules! spv {
     ($n:literal) => {
@@ -114,7 +116,8 @@ struct DeltaW {
     a: Buffer,
     dt: Buffer,
     norm: Buffer,
-    /// last conv_k-1 inputs per channel, and the (dk x dv) state per value head
+    /// last conv_k-1 inputs per channel, and the (dk x dv) state per value
+    /// head; one of each per sequence slot
     conv_state: Buffer,
     s_state: Buffer,
 }
@@ -188,8 +191,10 @@ struct Scratch {
     embd_in: Buffer,
     rope_in: Buffer,
     /// host-written: per token two (start, length) ranges of cache positions
-    /// flash attention skips (branches, see `eval_tree`)
+    /// flash attention skips (branches, see `eval_tree`; slots, see `eval_step`)
     gap: Buffer,
+    /// host-written: the recurrent-state slot of each sequence in a chunk
+    seqs: Buffer,
     rope: Buffer,
     readback: Buffer,
     /// FFN input read by the CPU, and its output written back
@@ -226,8 +231,16 @@ pub struct Model {
     /// the GPU's FFN share, submitted while the CPU computes its own
     cb_par: vk::CommandBuffer,
     fence_par: vk::Fence,
-    /// tokens currently held in the KV cache
+    /// tokens currently held in the KV cache (slot 0)
     pub history: Vec<u32>,
+    /// Sequence slots for decoding several streams as one batch. Slot 0 starts
+    /// at cache position 0 and may use the whole cache; slot s >= 1 owns the
+    /// `slot_len` positions ending at n_ctx - (s-1)*slot_len, so the side
+    /// slots fill the cache from the top while slot 0 grows from the bottom.
+    pub n_slots: usize,
+    pub slot_len: usize,
+    /// tokens held by slots 1.. (index s-1)
+    side: Vec<Vec<u32>>,
     pub prefix_cache: PrefixCache,
     /// zeros the size of the biggest recurrent state, to clear it with a copy
     zeros: Buffer,
@@ -255,6 +268,8 @@ const SNAPSHOT_MIN: usize = 128;
 /// A snapshot is restored only if it covers this many more tokens than the live cache.
 const RESTORE_GAIN: usize = 16;
 const MAX_SNAPSHOTS: usize = 32;
+/// A hybrid model saves a prompt's snapshot when it saves this much prefill.
+const HYBRID_SNAPSHOT_MIN: usize = 32;
 
 /// Saved KV prefixes: a request that shares a long prefix with an earlier one,
 /// but not with the one just before it, restores it instead of prefilling.
@@ -296,6 +311,8 @@ pub struct Timing {
 
 pub struct LoadOptions {
     pub n_ctx: usize,
+    /// sequence slots for batched decoding (1 = a single sequence)
+    pub n_slots: usize,
     /// Cap on VRAM used by this process in MiB (None = what the driver reports free).
     pub vram_limit_mib: Option<u64>,
     /// Never compute on the CPU: what does not fit is read by the GPU over PCIe.
@@ -585,6 +602,9 @@ impl Model {
         };
         ensure!(n_experts <= 64, "more than 64 experts");
 
+        let n_slots = opts.n_slots.clamp(1, MAX_SLOTS);
+        let slot_len = if n_slots > 1 { n_ctx / n_slots / 64 * 64 } else { n_ctx };
+        ensure!(slot_len >= 64, "context {n_ctx} is too small for {n_slots} slots");
         let gpu = Gpu::new()?;
         let mm = |fmt: Fmt| gpu.kernel("matmul", spv!("matmul"), 3, &[fmt as u32, 1]);
         let experts = |name, spv: &[u8], n_bind, extra: &[u32]| -> Result<Vec<Kernel>> {
@@ -621,14 +641,14 @@ impl Model {
             norm: gpu.kernel("norm", spv!("norm"), 4, &[])?,
             addnorm: gpu.kernel("add_norm", spv!("addnorm"), 5, &[])?,
             elt: gpu.kernel("elementwise", spv!("elt"), 3, &[])?,
-            store: gpu.kernel("rope_kv_store", spv!("store"), 3, &[])?,
+            store: gpu.kernel("rope_kv_store", spv!("store"), 4, &[])?,
             flash: (1..=nh / nkv)
                 .filter(|gs| (nh / nkv) % gs == 0)
                 .map(|gs| Ok((gs, gpu.kernel("flash_attn", spv!("flash"), 6, &[(nh / nkv / gs) as u32, hd as u32, gs as u32])?)))
                 .collect::<Result<_>>()?,
             flash_combine: gpu.kernel("flash_combine", spv!("flash_combine"), 3, &[hd as u32])?,
-            conv: optional(hp.ssm.is_some(), "conv", spv!("conv"), 3, &[hp.ssm.map_or(4, |m| m.conv_k as u32)])?,
-            delta: optional(hp.ssm.is_some(), "delta_rule", spv!("delta"), 9, &[])?,
+            conv: optional(hp.ssm.is_some(), "conv", spv!("conv"), 4, &[hp.ssm.map_or(4, |m| m.conv_k as u32)])?,
+            delta: optional(hp.ssm.is_some(), "delta_rule", spv!("delta"), 10, &[])?,
             qsplit: optional(hp.attn_gate, "qsplit", spv!("qsplit"), 3, &[])?,
         };
 
@@ -702,12 +722,13 @@ impl Model {
             expert_count: f(&mut ld, n_experts)?,
             expert_list: f(&mut ld, nb * n_experts)?,
             part: f(&mut ld, part_len)?,
-            logits: f(&mut ld, hp.n_vocab)?,
+            logits: f(&mut ld, n_slots * hp.n_vocab)?,
             embd_in: gpu.alloc((nb * e * 4) as u64, Mem::Host)?,
             rope_in: gpu.alloc((rope_floats * 4) as u64, Mem::Host)?,
             gap: gpu.alloc((nb * 16) as u64, Mem::Host)?,
+            seqs: gpu.alloc((nb * 4) as u64, Mem::Host)?,
             rope: f(&mut ld, rope_floats)?,
-            readback: gpu.alloc(hp.n_vocab as u64 * 4, Mem::Readback)?,
+            readback: gpu.alloc((n_slots * hp.n_vocab) as u64 * 4, Mem::Readback)?,
             cpu_x: gpu.alloc((e * 4) as u64, Mem::Readback)?,
             cpu_y: gpu.alloc((e * 4) as u64, Mem::Host)?,
             qg: f(&mut ld, nb * if hp.attn_gate { 2 * qw } else { 1 })?,
@@ -852,8 +873,8 @@ impl Model {
                     a: ld.floats(&blk("ssm_a"), m.nv, None)?,
                     dt: ld.floats(&blk("ssm_dt.bias"), m.nv, None)?,
                     norm: ld.floats(&n("ssm_norm"), m.dv, None)?,
-                    conv_state: zeros(&mut ld, m.conv_dim() * (m.conv_k - 1))?,
-                    s_state: zeros(&mut ld, m.nv * m.dk * m.dv)?,
+                    conv_state: zeros(&mut ld, n_slots * m.conv_dim() * (m.conv_k - 1))?,
+                    s_state: zeros(&mut ld, n_slots * m.nv * m.dk * m.dv)?,
                 })
             };
             let gemma = hp.family == Family::Gemma3;
@@ -935,6 +956,9 @@ impl Model {
             cb_par,
             fence_par,
             history: Vec::new(),
+            n_slots,
+            slot_len,
+            side: vec![Vec::new(); n_slots - 1],
             prefix_cache: PrefixCache::default(),
             zeros,
             vram_bytes,
@@ -950,18 +974,54 @@ impl Model {
         self.history.len()
     }
 
+    /// Tokens held by sequence slot `s`.
+    pub fn slot_history(&self, s: usize) -> &[u32] {
+        if s == 0 { &self.history } else { &self.side[s - 1] }
+    }
+
+    fn slot_history_mut(&mut self, s: usize) -> &mut Vec<u32> {
+        if s == 0 { &mut self.history } else { &mut self.side[s - 1] }
+    }
+
+    /// First cache position of slot `s`.
+    pub fn slot_base(&self, s: usize) -> usize {
+        if s == 0 { 0 } else { self.n_ctx - s * self.slot_len }
+    }
+
+    /// Positions slot `s` may hold. Slot 0's run into the side slots: the
+    /// caller keeps it below the ones in use.
+    pub fn slot_cap(&self, s: usize) -> usize {
+        if s == 0 { self.n_ctx } else { self.slot_len }
+    }
+
+    /// Slot 0 wrote cache positions below `end`: side slots it ran into lose
+    /// what they held.
+    fn clobber(&mut self, end: usize) {
+        for s in 1..self.n_slots {
+            if self.slot_base(s) < end && !self.side[s - 1].is_empty() {
+                self.truncate_slot(s, 0);
+            }
+        }
+    }
+
     /// Forget cached tokens past `n`; returns how many remain cached. A hybrid
     /// model's recurrent state cannot be rolled back, so it restarts from zero.
     pub fn truncate(&mut self, n: usize) -> usize {
-        if n >= self.history.len() {
-            return self.history.len();
+        self.truncate_slot(0, n)
+    }
+
+    pub fn truncate_slot(&mut self, s: usize, n: usize) -> usize {
+        let ssm = self.hp.ssm.is_some();
+        let h = self.slot_history_mut(s);
+        if n >= h.len() {
+            return h.len();
         }
-        if self.hp.ssm.is_some() {
-            self.history.clear();
-            self.reset_state().expect("clearing the recurrent state");
+        if ssm {
+            h.clear();
+            self.reset_state(s).expect("clearing the recurrent state");
             return 0;
         }
-        self.history.truncate(n);
+        h.truncate(n);
         n
     }
 
@@ -970,62 +1030,110 @@ impl Model {
     /// reaches further. A long live prefix about to be dropped is saved first.
     /// Returns how many tokens are cached.
     pub fn reuse(&mut self, tokens: &[u32], limit: usize) -> Result<usize> {
-        let live = common(&self.history, tokens).min(limit);
-        if self.hp.ssm.is_some() || self.prefix_cache.budget == 0 {
-            return Ok(self.truncate(live));
+        self.reuse_slot(0, tokens, limit)
+    }
+
+    /// `reuse` for sequence slot `s`; snapshots move between slots.
+    pub fn reuse_slot(&mut self, s: usize, tokens: &[u32], limit: usize) -> Result<usize> {
+        let base = self.slot_base(s);
+        if s > 0 && self.history.len() > base {
+            // slot 0 (idle: the caller keeps a running one below) held tokens
+            // in this slot's positions
+            if self.prefix_cache.budget > 0 && self.history.len() - base >= SNAPSHOT_MIN {
+                self.save_snapshot(0)?;
+            }
+            self.truncate_slot(0, base);
         }
-        if self.history.len() - live >= SNAPSHOT_MIN {
-            self.save_snapshot()?;
+        let limit = limit.min(self.slot_cap(s));
+        let ssm = self.hp.ssm.is_some();
+        let mut live = common(self.slot_history(s), tokens).min(limit);
+        if ssm && live < self.slot_history(s).len() {
+            live = 0; // the recurrent state holds the whole history or nothing
         }
-        let best = self.prefix_cache.snaps.iter().enumerate().map(|(i, s)| (i, common(&s.tokens, tokens).min(limit))).max_by_key(|x| x.1);
+        if self.prefix_cache.budget == 0 {
+            return Ok(self.truncate_slot(s, live));
+        }
+        if self.slot_history(s).len() - live >= SNAPSHOT_MIN {
+            self.save_snapshot(s)?;
+        }
+        // a hybrid model's snapshot holds the recurrent state after all of its
+        // tokens, so only a whole one can be restored
+        let usable = |sn: &Snapshot| if ssm { if sn.tokens.len() <= limit && tokens.starts_with(&sn.tokens) { sn.tokens.len() } else { 0 } } else { common(&sn.tokens, tokens).min(limit) };
+        let best = self.prefix_cache.snaps.iter().enumerate().map(|(i, sn)| (i, usable(sn))).max_by_key(|x| x.1);
         if let Some((i, n)) = best.filter(|b| b.1 >= live + RESTORE_GAIN) {
-            self.restore_snapshot(i, n)?;
+            self.restore_snapshot(s, i, n)?;
             return Ok(n);
         }
-        Ok(self.truncate(live))
+        Ok(self.truncate_slot(s, live))
     }
 
     /// (cache buffer, offset in the cache, length) of each KV range holding
-    /// the first `n` positions; the snapshot stores them back to back.
-    fn kv_ranges(&self, n: usize) -> Vec<(vk::Buffer, u64, u64)> {
+    /// `n` positions from `base` (a multiple of 64, one K tile); the snapshot
+    /// stores them back to back.
+    fn kv_ranges(&self, base: usize, n: usize) -> Vec<(vk::Buffer, u64, u64)> {
         let (nkv, hd, ctx) = (self.hp.n_kv as u64, self.hp.head_dim as u64, self.n_ctx as u64);
         let tile = hd * 64 * 2; // K: [head][pos/64][hd/8][64][8 halves]
         let k_len = n.div_ceil(64) as u64 * tile;
         let v_len = n as u64 * hd * 2; // V: [head][pos][hd halves]
+        let b = base as u64;
         let mut out = Vec::new();
         for l in &self.layers {
             if let Mixer::Attn(a) = &l.mixer {
                 for h in 0..nkv {
-                    out.push((a.kc.buf, h * (ctx / 64) * tile, k_len));
-                    out.push((a.vc.buf, h * ctx * hd * 2, v_len));
+                    out.push((a.kc.buf, (h * (ctx / 64) + b / 64) * tile, k_len));
+                    out.push((a.vc.buf, (h * ctx + b) * hd * 2, v_len));
                 }
             }
         }
         out
     }
 
-    /// Copy the live cache to a new snapshot, evicting the least recently used
-    /// ones to stay in budget. Snapshots it extends are dropped.
-    fn save_snapshot(&mut self) -> Result<()> {
-        let ranges = self.kv_ranges(self.history.len());
+    /// (state buffer, offset, length) of slot `s`'s recurrent state in each
+    /// delta layer: conv tail, then delta-rule state.
+    fn state_ranges(&self, s: usize) -> Vec<(vk::Buffer, u64, u64)> {
+        let mut out = Vec::new();
+        for l in &self.layers {
+            if let Mixer::Delta(d) = &l.mixer {
+                for b in [&d.conv_state, &d.s_state] {
+                    let one = b.size / self.n_slots as u64;
+                    out.push((b.buf, s as u64 * one, one));
+                }
+            }
+        }
+        out
+    }
+
+    /// Everything a snapshot of `n` tokens of slot `s` holds, in its order.
+    fn snapshot_ranges(&self, s: usize, n: usize) -> Vec<(vk::Buffer, u64, u64)> {
+        let mut r = self.kv_ranges(self.slot_base(s), n);
+        r.extend(self.state_ranges(s));
+        r
+    }
+
+    /// Copy slot `s`'s cache to a new snapshot, evicting the least recently
+    /// used ones to stay in budget. Snapshots it extends are dropped (on a
+    /// hybrid model they hold the state at another point, so they stay).
+    fn save_snapshot(&mut self, s: usize) -> Result<()> {
+        let history = self.slot_history(s).to_vec();
+        let ranges = self.snapshot_ranges(s, history.len());
+        let ssm = self.hp.ssm.is_some();
         let pc = &mut self.prefix_cache;
         pc.tick += 1;
-        if let Some(s) = pc.snaps.iter_mut().find(|s| s.tokens.starts_with(&self.history)) {
-            s.tick = pc.tick; // already saved
+        if let Some(sn) = pc.snaps.iter_mut().find(|sn| if ssm { sn.tokens == history } else { sn.tokens.starts_with(&history) }) {
+            sn.tick = pc.tick; // already saved
             return Ok(());
         }
         let size: u64 = ranges.iter().map(|r| r.2).sum();
         if size > pc.budget {
             return Ok(());
         }
-        let history = &self.history;
-        let (stale, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut pc.snaps).into_iter().partition(|s| history.starts_with(&s.tokens));
+        let (stale, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut pc.snaps).into_iter().partition(|sn| !ssm && history.starts_with(&sn.tokens));
         pc.snaps = keep;
-        for s in stale {
-            self.gpu.free(s.buf);
+        for sn in stale {
+            self.gpu.free(sn.buf);
         }
         while !pc.snaps.is_empty() && (pc.bytes() + size > pc.budget || pc.snaps.len() >= MAX_SNAPSHOTS) {
-            let i = pc.snaps.iter().enumerate().min_by_key(|(_, s)| s.tick).map(|x| x.0).unwrap();
+            let i = pc.snaps.iter().enumerate().min_by_key(|(_, sn)| sn.tick).map(|x| x.0).unwrap();
             self.gpu.free(pc.snaps.swap_remove(i).buf);
         }
         let buf = self.gpu.alloc(size, Mem::Host)?;
@@ -1044,18 +1152,21 @@ impl Model {
         r.end()?;
         self.gpu.submit(self.cb, self.fence)?;
         self.gpu.wait(self.fence)?;
-        pc.snaps.push(Snapshot { tokens: self.history.clone(), buf, tick: pc.tick });
+        pc.snaps.push(Snapshot { tokens: history, buf, tick: pc.tick });
         pc.saves += 1;
         Ok(())
     }
 
-    /// Load the first `n` tokens of snapshot `i` into the live cache.
-    fn restore_snapshot(&mut self, i: usize, n: usize) -> Result<()> {
+    /// Load the first `n` tokens of snapshot `i` into slot `s`.
+    fn restore_snapshot(&mut self, s: usize, i: usize, n: usize) -> Result<()> {
         let snap_len = self.prefix_cache.snaps[i].tokens.len();
         let src = self.prefix_cache.snaps[i].buf.buf;
+        let base = self.slot_base(s);
         let mut regions: Vec<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
         let mut at = 0;
-        for ((dst, off, len), (_, _, part)) in self.kv_ranges(snap_len).into_iter().zip(self.kv_ranges(n)) {
+        // a hybrid snapshot is restored whole (n == snap_len), with its state
+        let (from, to) = if self.hp.ssm.is_some() { (self.snapshot_ranges(0, snap_len), self.snapshot_ranges(s, n)) } else { (self.kv_ranges(0, snap_len), self.kv_ranges(base, n)) };
+        for ((_, _, len), (dst, off, part)) in from.into_iter().zip(to) {
             match regions.last_mut() {
                 Some(r) if r.1 == dst => {}
                 _ => regions.push((src, dst, Vec::new())),
@@ -1070,21 +1181,26 @@ impl Model {
         self.gpu.wait(self.fence)?;
         let pc = &mut self.prefix_cache;
         pc.tick += 1;
-        let s = &mut pc.snaps[i];
-        s.tick = pc.tick;
-        self.history = s.tokens[..n].to_vec();
+        let sn = &mut pc.snaps[i];
+        sn.tick = pc.tick;
+        let tokens = sn.tokens[..n].to_vec();
         pc.restores += 1;
         pc.restored_tokens += n;
+        *self.slot_history_mut(s) = tokens;
+        if s == 0 {
+            self.clobber(n);
+        }
         Ok(())
     }
 
-    /// Zero every delta layer's conv tail and state.
-    fn reset_state(&mut self) -> Result<()> {
+    /// Zero slot `s`'s conv tail and state in every delta layer.
+    fn reset_state(&mut self, s: usize) -> Result<()> {
         let mut r = Rec::begin(&self.gpu, self.cb, None)?;
         for l in &self.layers {
             if let Mixer::Delta(d) = &l.mixer {
                 for b in [&d.conv_state, &d.s_state] {
-                    r.copy(self.zeros.all(), b.all(), b.size);
+                    let one = b.size / self.n_slots as u64;
+                    r.copy(self.zeros.all(), b.at(s as u64 * one), one);
                 }
             }
         }
@@ -1131,11 +1247,84 @@ impl Model {
             self.eval_chunk(chunk, i + 1 == n_chunks, &[], &[])?;
         }
         let t = std::time::Instant::now();
-        let ptr = self.s.readback.ptr as *const f32;
-        let scale = 1.0 / self.hp.logit_scale;
-        let out = unsafe { std::slice::from_raw_parts(ptr, self.hp.n_vocab) }.iter().map(|&l| l * scale).collect();
+        let (raw, scale) = self.step_logits(1);
+        let out = raw.iter().map(|&l| l * scale).collect();
         self.timing.logits += t.elapsed();
         Ok(out)
+    }
+
+    /// Evaluate `prompt` past its first `cached` tokens in slot `s` and return
+    /// the logits after it. A hybrid model's recurrent state cannot be rolled
+    /// back, so before the last token it saves a snapshot, where the same
+    /// prompt (or a longer one) can start from next time.
+    pub fn eval_prompt(&mut self, s: usize, prompt: &[u32], cached: usize) -> Result<Vec<f32>> {
+        let n = prompt.len();
+        if self.hp.ssm.is_some() && self.prefix_cache.budget > 0 && n >= cached + 1 + HYBRID_SNAPSHOT_MIN {
+            self.eval_slot(s, &prompt[cached..n - 1])?;
+            self.save_snapshot(s)?;
+            return self.eval_slot(s, &prompt[n - 1..]);
+        }
+        self.eval_slot(s, &prompt[cached..])
+    }
+
+    /// `eval` for sequence slot `s`: a stream's prompt, on its own.
+    pub fn eval_slot(&mut self, s: usize, tokens: &[u32]) -> Result<Vec<f32>> {
+        if s == 0 {
+            return self.eval(tokens);
+        }
+        ensure!(!tokens.is_empty(), "no tokens to evaluate");
+        let past = self.side[s - 1].len();
+        if past + tokens.len() > self.slot_len {
+            bail!("slot full: {past} + {} tokens > {}", tokens.len(), self.slot_len);
+        }
+        let base = self.slot_base(s);
+        let n_chunks = tokens.chunks(N_BATCH).len();
+        for (i, chunk) in tokens.chunks(N_BATCH).enumerate() {
+            let p = self.side[s - 1].len();
+            // every logical position maps past the cache below the slot
+            let gaps = vec![[0, base as u32, u32::MAX, 0]; chunk.len()];
+            self.eval_core(chunk, base + p, &gaps, &[s as u32], chunk.len(), p + chunk.len(), (i + 1 == n_chunks) as usize, &[])?;
+            self.side[s - 1].extend_from_slice(chunk);
+        }
+        let (raw, scale) = self.step_logits(1);
+        Ok(raw.iter().map(|&l| l * scale).collect())
+    }
+
+    /// One decode step for several streams: each (slot, token) appends the
+    /// token to its slot, and all of them are evaluated as one batch, so they
+    /// share every weight read. `step_logits` then has one row per item.
+    pub fn eval_step(&mut self, items: &[(usize, u32)]) -> Result<()> {
+        let n = items.len();
+        ensure!((1..=self.n_slots).contains(&n), "{n} streams for {} slots", self.n_slots);
+        let (mut gaps, mut seqs, mut visible) = (Vec::with_capacity(n), Vec::with_capacity(n), 0);
+        for (t, &(s, _)) in items.iter().enumerate() {
+            ensure!(s < self.n_slots && !items[..t].iter().any(|x| x.0 == s), "bad or repeated slot {s}");
+            let p = self.slot_history(s).len();
+            ensure!(p < self.slot_cap(s), "slot {s} is full");
+            let base = self.slot_base(s);
+            // Logical positions 0..=p sit at cache base..=base+p. With pos0 = 0
+            // the second gap only sets the causal count, pos0 + t + 1 - base -
+            // len2 = p + 1 (wrapping arithmetic); it starts past every position.
+            gaps.push([0, base as u32, u32::MAX, (t as u32).wrapping_sub((base + p) as u32)]);
+            seqs.push(s as u32);
+            visible = visible.max(p + 1);
+        }
+        let tokens: Vec<u32> = items.iter().map(|x| x.1).collect();
+        self.eval_core(&tokens, 0, &gaps, &seqs, 1, visible, n, &[])?;
+        for &(s, tok) in items {
+            self.slot_history_mut(s).push(tok);
+        }
+        let end = self.history.len();
+        self.clobber(end);
+        Ok(())
+    }
+
+    /// The first `n` rows of logits from the last evaluation, as computed (one
+    /// per `eval_step` item), and the factor that scales them.
+    pub fn step_logits(&self, n: usize) -> (&[f32], f32) {
+        assert!(n <= self.n_slots);
+        let raw = unsafe { std::slice::from_raw_parts(self.s.readback.ptr as *const f32, n * self.hp.n_vocab) };
+        (raw, 1.0 / self.hp.logit_scale)
     }
 
     /// Append `tokens` to the context and return the output-normed hidden state
@@ -1233,8 +1422,9 @@ impl Model {
     }
 
     /// `gaps`: per token two (start, length) ranges of cache positions that
-    /// attention skips, the second's start counted after the first; empty for none.
-    fn write_inputs(&self, tokens: &[u32], gaps: &[[u32; 4]]) -> Result<()> {
+    /// attention skips, the second's start counted after the first; empty for
+    /// none. `seqs`: the recurrent-state slot of each sequence.
+    fn write_inputs(&self, tokens: &[u32], pos0: usize, gaps: &[[u32; 4]], seqs: &[u32]) -> Result<()> {
         let e = self.hp.n_embd;
         let (ty, data) = (self.embd.0, &self.embd.1);
         let row_bytes = data.len() / self.hp.n_vocab;
@@ -1252,13 +1442,16 @@ impl Model {
         for (i, g) in gap.iter_mut().enumerate() {
             *g = gaps.get(i).copied().unwrap_or([0; 4]);
         }
+        unsafe { std::ptr::copy_nonoverlapping(seqs.as_ptr(), self.s.seqs.ptr as *mut u32, seqs.len().min(N_BATCH)) };
         let half = self.hp.rope_dim / 2;
         let table = N_BATCH * half * 2;
         let out = unsafe { std::slice::from_raw_parts_mut(self.s.rope_in.ptr as *mut f32, self.hp.ropes.len() * table) };
         for (r, rope) in self.hp.ropes.iter().enumerate() {
             for i in 0..tokens.len() {
-                // a branch token's position counts only the prefix and its own branch
-                let pos = (self.n_past() + i - gaps.get(i).map_or(0, |g| (g[1] + g[3]) as usize)) as f64;
+                // a branch token's position counts only the prefix and its own
+                // branch; a slot's, its own sequence (wrapping, see eval_step)
+                let skip = gaps.get(i).map_or(0, |g| g[1].wrapping_add(g[3]));
+                let pos = ((pos0 + i) as u32).wrapping_sub(skip) as f64;
                 for (p, &f) in rope.freq.iter().enumerate() {
                     let (sin, cos) = (pos * f as f64).sin_cos();
                     out[r * table + (i * half + p) * 2] = cos as f32 * rope.scale;
@@ -1478,13 +1671,27 @@ impl Model {
 
     /// `rows`: chunk positions whose output-normed hidden state is copied to `hidden_rb`.
     fn eval_chunk(&mut self, tokens: &[u32], want_logits: bool, rows: &[usize], gaps: &[[u32; 4]]) -> Result<()> {
+        let pos0 = self.n_past();
+        let n = tokens.len();
+        self.eval_core(tokens, pos0, gaps, &[0], n, pos0 + n, want_logits as usize, rows)?;
+        self.history.extend_from_slice(tokens);
+        self.clobber(pos0 + n);
+        Ok(())
+    }
+
+    /// Evaluate one chunk at cache positions from `pos0` (moved by `gaps`).
+    /// The chunk is `seqs.len()` sequences of `tps` tokens each, `seqs` giving
+    /// their recurrent-state slots; `visible` is the most positions any token
+    /// attends to. The last `n_logits` rows are projected to logits.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_core(&mut self, tokens: &[u32], pos0: usize, gaps: &[[u32; 4]], seqs: &[u32], tps: usize, visible: usize, n_logits: usize, rows: &[usize]) -> Result<()> {
+        debug_assert_eq!(seqs.len() * tps, tokens.len());
         let t_in = std::time::Instant::now();
-        self.write_inputs(tokens, gaps)?;
+        self.write_inputs(tokens, pos0, gaps, seqs)?;
         self.timing.inputs += t_in.elapsed();
         let t_rec = std::time::Instant::now();
         let (wait0, cpu0) = (self.timing.wait, self.timing.cpu_ffn);
         let n = tokens.len();
-        let pos0 = self.n_past();
         let hp = &self.hp;
         let (e, nh, nkv, hd) = (hp.n_embd, hp.n_head, hp.n_kv, hp.head_dim);
         let (qw, kw) = (nh * hd, nkv * hd);
@@ -1494,15 +1701,15 @@ impl Model {
         r.copy(s.embd_in.all(), s.h.all(), (n * e * 4) as u64);
         r.copy(s.rope_in.all(), s.rope.all(), (hp.ropes.len() * N_BATCH * hp.rope_dim * 4) as u64);
 
-        let n_total = pos0 + n;
         let cap = self.n_ctx as u32;
+        let n_seq = seqs.len() as u32;
         // hn already holds this layer's attention-normed input (written by the
         // previous layer's fused add_norm)
         let mut hn_ready = false;
         for (il, l) in self.layers.iter().enumerate() {
             let (table, window) = hp.layer(il);
             let window_u = window.map_or(u32::MAX, |w| w as u32);
-            let visible = window.map_or(n_total, |w| n_total.min(w + n));
+            let visible = window.map_or(visible, |w| visible.min(w + n));
             let (fa_gs, att_slices) = attn_splits(visible, nkv, nh / nkv, n);
             let flash_k = &self.k.flash.iter().find(|(g, _)| *g == fa_gs).expect("flash kernel").1;
 
@@ -1541,7 +1748,7 @@ impl Model {
                 for (mode, src, dst, heads) in [(0u32, &s.q, &s.q, nh), (1, &s.k, &aw.kc, nkv), (2, &s.v, &aw.vc, nkv)] {
                     r.dispatch(
                         &self.k.store,
-                        &[src.all(), rope, dst.all()],
+                        &[src.all(), rope, dst.all(), s.gap.all()],
                         &[mode, heads as u32, hd as u32, pos0 as u32, cap, (hp.rope_dim / 2) as u32],
                         [heads as u32, n as u32, 1],
                     );
@@ -1579,16 +1786,16 @@ impl Model {
                     );
                     r.dispatch(
                         self.k.conv.as_ref().expect("conv kernel"),
-                        &[s.dqkv.all(), dw.conv.all(), dw.conv_state.all()],
-                        &[m.conv_dim() as u32, n as u32],
-                        [m.conv_dim().div_ceil(64) as u32, 1, 1],
+                        &[s.dqkv.all(), dw.conv.all(), dw.conv_state.all(), s.seqs.all()],
+                        &[m.conv_dim() as u32, tps as u32],
+                        [m.conv_dim().div_ceil(64) as u32, n_seq, 1],
                     );
                     r.barrier();
                     r.dispatch(
                         self.k.delta.as_ref().expect("delta kernel"),
-                        &[s.dqkv.all(), s.dalpha.all(), s.dbeta.all(), s.dz.all(), dw.a.all(), dw.dt.all(), dw.norm.all(), dw.s_state.all(), s.ao.all()],
-                        &[n as u32, m.nk as u32, m.nv as u32, hp.norm_eps.to_bits()],
-                        [m.nv as u32, 1, 1],
+                        &[s.dqkv.all(), s.dalpha.all(), s.dbeta.all(), s.dz.all(), dw.a.all(), dw.dt.all(), dw.norm.all(), dw.s_state.all(), s.ao.all(), s.seqs.all()],
+                        &[tps as u32, m.nk as u32, m.nv as u32, hp.norm_eps.to_bits()],
+                        [m.nv as u32, n_seq, 1],
                     );
                     r.barrier();
                     &dw.out
@@ -1677,11 +1884,12 @@ impl Model {
             }
             hn_ready = true;
         }
-        if want_logits {
-            // hn holds the output-normed rows of every token; only the last is projected
-            let last = s.hn.at(((n - 1) * e * 4) as u64);
-            self.matmuls(&mut r, &[(&self.output, last, &s.logits)], 1);
-            r.copy(s.logits.all(), s.readback.all(), (hp.n_vocab * 4) as u64);
+        if n_logits > 0 {
+            // hn holds the output-normed rows of every token; only the last
+            // n_logits are projected
+            let last = s.hn.at(((n - n_logits) * e * 4) as u64);
+            self.matmuls(&mut r, &[(&self.output, last, &s.logits)], n_logits);
+            r.copy(s.logits.all(), s.readback.all(), (n_logits * hp.n_vocab * 4) as u64);
         }
         for (k, &row) in rows.iter().enumerate() {
             r.copy(s.hn.at((row * e * 4) as u64), s.hidden_rb.at((k * e * 4) as u64), (e * 4) as u64);
@@ -1690,7 +1898,6 @@ impl Model {
         self.timing.submits += 1;
         // everything but GPU waits and CPU FFN work is recording time
         self.timing.record += t_rec.elapsed() - (self.timing.wait - wait0) - (self.timing.cpu_ffn - cpu0);
-        self.history.extend_from_slice(tokens);
         Ok(())
     }
 
