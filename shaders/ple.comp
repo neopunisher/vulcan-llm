@@ -1,0 +1,42 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Qwen 4's per-layer n-gram embedding (PLE), gate part. One wave per
+// (stream s, token t), reading the hyper-connection residual res[t][s]:
+//   kn = rmsnorm(key[t][s]) * wk[s]      qn = rmsnorm(res[t][s]) * wq[s]
+//   d  = (kn . qn) / sqrt(E)             g  = sigmoid(sign(d) * sqrt(max(|d|, 1e-6)))
+//   gated = g * value[t]                 cn[t][s] = rmsnorm(gated) * wc[s]
+//   res[t][s] += gated
+// ple_conv.comp then adds silu(conv(cn)) to res.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer R { vec4 res[]; };
+layout(set = 0, binding = 1) readonly buffer K { vec4 key[]; };   // [t][s][E]
+layout(set = 0, binding = 2) readonly buffer V { vec4 val[]; };   // [t][E]
+layout(set = 0, binding = 3) readonly buffer W { vec4 w[]; };     // wk | wq | wc, each [s][E]
+layout(set = 0, binding = 4) writeonly buffer C { vec4 cn[]; };   // [t][s][E]
+layout(push_constant) uniform P { uint n4; uint hc; float eps; };
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    uint base = (t * hc + s) * n4;
+    uint ws = hc * n4;
+    float sk = 0.0, sq = 0.0, sv = 0.0, kq = 0.0;
+    for (uint i = lane; i < n4; i += 64u) {
+        vec4 k = key[base + i], q = res[base + i], v = val[t * n4 + i];
+        sk += dot(k, k);
+        sq += dot(q, q);
+        sv += dot(v, v);
+        kq += dot(k * w[s * n4 + i], q * w[ws + s * n4 + i]);
+    }
+    float n = float(n4 * 4u);
+    float rk = inversesqrt(subgroupAdd(sk) / n + eps);
+    float rq = inversesqrt(subgroupAdd(sq) / n + eps);
+    float d = subgroupAdd(kq) * rk * rq * inversesqrt(n);
+    float g = 1.0 / (1.0 + exp(-sign(d) * sqrt(max(abs(d), 1e-6))));
+    float rg = inversesqrt(g * g * subgroupAdd(sv) / n + eps);
+    for (uint i = lane; i < n4; i += 64u) {
+        vec4 gv = g * val[t * n4 + i];
+        cn[base + i] = gv * rg * w[2u * ws + s * n4 + i];
+        res[base + i] += gv;
+    }
+}

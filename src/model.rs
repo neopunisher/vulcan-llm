@@ -29,6 +29,9 @@ macro_rules! spv {
     };
 }
 
+mod expert_cache;
+mod qwen4;
+
 /// The batched matmul for `nt` vectors of `cols` columns (the column count is
 /// baked in: see shaders/matmul_batch.comp).
 fn batch_kernel(gpu: &Gpu, fmt: Fmt, nt: usize, cols: usize) -> Result<Kernel> {
@@ -39,7 +42,7 @@ fn batch_kernel(gpu: &Gpu, fmt: Fmt, nt: usize, cols: usize) -> Result<Kernel> {
 /// their ISA without loading a model.
 pub fn compile_matmuls() -> Result<()> {
     let gpu = Gpu::new()?;
-    for fmt in [Fmt::Q4K, Fmt::Q6K, Fmt::Q40, Fmt::Q80] {
+    for fmt in [Fmt::Q4K, Fmt::Q6K, Fmt::Q40, Fmt::Q80, Fmt::F16, Fmt::F32] {
         for &nt in &WIDTHS {
             if nt == 1 {
                 gpu.kernel("matmul", spv!("matmul"), 3, &[fmt as u32, 1])?;
@@ -140,7 +143,7 @@ struct Layer {
 
 struct Kernels {
     /// single token, [format]
-    matmul: [Kernel; 4],
+    matmul: [Kernel; 6],
     /// batched, specialised on the column count; built at load: (format, width, cols)
     matmul_batch: std::cell::RefCell<std::collections::HashMap<(Fmt, usize, usize), Kernel>>,
     /// [format], only for mixture-of-experts models
@@ -246,6 +249,8 @@ pub struct Model {
     /// Wall time split of eval(): [inputs, record, gpu wait, logits copy], plus
     /// GPU span (first to last command) from two timestamps per submission.
     pub timing: Timing,
+    /// Qwen 4's hyper-connections, CPU experts and n-gram embedding
+    q4: Option<Box<qwen4::Q4>>,
 }
 
 /// A copy of the KV cache for one token prefix, in system RAM.
@@ -390,7 +395,11 @@ impl Loader<'_> {
         ensure!(t.dims == [cols as u64, rows as u64], "{name}: shape {:?}, expected [{cols}, {rows}]", t.dims);
         ensure!(cols % repack::BLOCK == 0, "{name}: {cols} columns is not a multiple of 256");
         let fmt = Fmt::from_type(t.ty).with_context(|| name.to_string())?;
-        Ok((fmt, self.g.read(&t)?))
+        let raw = self.g.read(&t)?;
+        Ok(match fmt {
+            Fmt::F16 | Fmt::F32 => (fmt, repack::float_source(t.ty, &raw, fmt)?),
+            _ => (fmt, raw),
+        })
     }
 
     fn pack(&mut self, name: &str, fmt: Fmt, cols: usize, data: &[u8], rows: usize, perm: Perm) -> Result<Matrix> {
@@ -472,6 +481,9 @@ impl Loader<'_> {
 /// (blocks per slice, slices) for one matmul. Narrow matrices are cut along
 /// their columns to give the 28 CUs enough waves; the best count differs
 /// between the memory-bound single-vector case and the ALU-bound batch.
+/// Threads sharing one column of the delta-rule state (see shaders/delta.comp).
+const DELTA_ROWS: u32 = 4;
+
 fn slices_for(rows: usize, cols: usize, batch: bool) -> (usize, usize) {
     let n_blocks = cols / repack::BLOCK;
     let tiles = rows.div_ceil(repack::TILE);
@@ -592,12 +604,14 @@ impl Model {
             Ffn::Experts { n, used } => (n, used),
             _ => (0, 0),
         };
-        ensure!(n_experts <= 64, "more than 64 experts");
+        // Qwen 4's routed experts run on the CPU (model/qwen4.rs); the GPU kernels take up to 64
+        let gpu_experts = if hp.family == Family::Qwen4 { 0 } else { n_experts };
+        ensure!(gpu_experts <= 64, "more than 64 experts");
 
         let gpu = Gpu::new()?;
         let mm = |fmt: Fmt| gpu.kernel("matmul", spv!("matmul"), 3, &[fmt as u32, 1]);
         let experts = |name, spv: &[u8], n_bind, extra: &[u32]| -> Result<Vec<Kernel>> {
-            if n_experts == 0 {
+            if gpu_experts == 0 {
                 return Ok(Vec::new());
             }
             [Fmt::Q4K, Fmt::Q6K, Fmt::Q40, Fmt::Q80]
@@ -611,11 +625,11 @@ impl Model {
             Ok(if on { Some(gpu.kernel(name, spv, n, spec)?) } else { None })
         };
         let k = Kernels {
-            matmul: [mm(Fmt::Q4K)?, mm(Fmt::Q6K)?, mm(Fmt::Q40)?, mm(Fmt::Q80)?],
+            matmul: [mm(Fmt::Q4K)?, mm(Fmt::Q6K)?, mm(Fmt::Q40)?, mm(Fmt::Q80)?, mm(Fmt::F16)?, mm(Fmt::F32)?],
             matmul_batch: Default::default(),
             moe,
             moe_batch,
-            route: if n_experts > 0 {
+            route: if gpu_experts > 0 {
                 let ne = n_experts as u32;
                 Some([
                     gpu.kernel("moe_route", spv!("route_part"), 3, &[ne])?,
@@ -625,7 +639,7 @@ impl Model {
             } else {
                 None
             },
-            combine: optional(n_experts > 0, "moe_combine", spv!("combine"), 3, &[used as u32])?,
+            combine: optional(gpu_experts > 0, "moe_combine", spv!("combine"), 3, &[used as u32])?,
             reduce: gpu.kernel("reduce", spv!("reduce"), 2, &[])?,
             norm: gpu.kernel("norm", spv!("norm"), 4, &[])?,
             addnorm: gpu.kernel("add_norm", spv!("addnorm"), 5, &[])?,
@@ -648,7 +662,7 @@ impl Model {
                     .collect::<Result<_>>()?
             },
             conv: optional(hp.ssm.is_some(), "conv", spv!("conv"), 3, &[hp.ssm.map_or(4, |m| m.conv_k as u32)])?,
-            delta: optional(hp.ssm.is_some(), "delta_rule", spv!("delta"), 9, &[])?,
+            delta: optional(hp.ssm.is_some(), "delta_rule", spv!("delta"), 9, &[(hp.family == Family::Qwen4) as u32, (hp.family == Family::Qwen4) as u32, DELTA_ROWS])?,
             qsplit: optional(hp.attn_gate, "qsplit", spv!("qsplit"), 3, &[])?,
         };
 
@@ -702,7 +716,14 @@ impl Model {
             _ if splittable => (repack::BLOCK..=ff).step_by(repack::BLOCK).map(gated_part).max().unwrap_or(0) + N_BATCH * e,
             _ => gated_part(ff),
         };
-        let part_len = [MAX_ATTN_SLICES * N_BATCH * qw, qkv_part, qkv_fused, part(e, qw.max(vd)), ffn_part, delta_part].into_iter().max().unwrap_or(0);
+        // Qwen 4: hyper-connection down/up, router, PLE key/value, shared expert
+        let q4_part = if hp.family == Family::Qwen4 {
+            let hc = qwen4::hc_count(&gguf)?;
+            [part(qwen4::HC_LR + hc, hc * e), part(hc * e, qwen4::HC_LR), part(n_experts + 1, e), part(hc * e, e), part(e, e), gated_part(ff)].into_iter().max().unwrap_or(0)
+        } else {
+            0
+        };
+        let part_len = [MAX_ATTN_SLICES * N_BATCH * qw, qkv_part, qkv_fused, part(e, qw.max(vd)), ffn_part, delta_part, q4_part].into_iter().max().unwrap_or(0);
 
         let rope_floats = hp.ropes.len() * nb * hp.rope_dim;
         let s = Scratch {
@@ -753,7 +774,8 @@ impl Model {
         marks.push(("kv cache", ld.vram_bytes));
         let output = ld.matrix(out_name, e, hp.n_vocab, None)?;
         marks.push(("output", ld.vram_bytes));
-        let out_norm = ld.norm("output_norm", e)?;
+        // Qwen 4 has no output norm: the head's hyper-connection mixer starts with its grouped norm
+        let out_norm = if hp.family == Family::Qwen4 { ld.norm("output_hc_norm", qwen4::hc_count(&gguf)? * e)? } else { ld.norm("output_norm", e)? };
         let mut layers = Vec::with_capacity(hp.n_layer);
         // What does not fit in VRAM goes to system RAM as a share of every gated
         // FFN: the CPU computes its share of a layer while the GPU computes the
@@ -865,11 +887,20 @@ impl Model {
             } else {
                 let m = hp.ssm.expect("recurrent layer without SSM geometry");
                 let zeros = |ld: &mut Loader, n: usize| ld.put(&vec![0u8; n * 4]);
+                // Qwen 4 stores [qkv | z] and [beta | alpha] as one matrix each
+                let merged = gguf.tensor(&n("attn_qkv_gate")).is_some();
+                let split = |ld: &mut Loader, name: &str, a: usize, b: usize| -> Result<(Matrix, Matrix)> {
+                    let (fmt, data) = ld.quantized(name, e, a + b)?;
+                    let (x, y) = data.split_at(data.len() / (a + b) * a);
+                    Ok((ld.pack(&format!("{name}[0]"), fmt, e, x, a, None)?, ld.pack(&format!("{name}[1]"), fmt, e, y, b, None)?))
+                };
+                let (qkv, z) = if merged { split(&mut ld, &n("attn_qkv_gate"), m.conv_dim(), m.value_dim())? } else { (ld.matrix(&n("attn_qkv"), e, m.conv_dim(), None)?, ld.matrix(&n("attn_gate"), e, m.value_dim(), None)?) };
+                let (beta, alpha) = if merged { split(&mut ld, &n("ssm_beta_alpha"), m.nv, m.nv)? } else { (ld.matrix(&n("ssm_beta"), e, m.nv, None)?, ld.matrix(&n("ssm_alpha"), e, m.nv, None)?) };
                 Mixer::Delta(DeltaW {
-                    qkv: ld.matrix(&n("attn_qkv"), e, m.conv_dim(), None)?,
-                    z: ld.matrix(&n("attn_gate"), e, m.value_dim(), None)?,
-                    alpha: ld.matrix(&n("ssm_alpha"), e, m.nv, None)?,
-                    beta: ld.matrix(&n("ssm_beta"), e, m.nv, None)?,
+                    qkv,
+                    z,
+                    alpha,
+                    beta,
                     out: ld.matrix(&n("ssm_out"), m.value_dim(), e, None)?,
                     conv: ld.floats(&n("ssm_conv1d"), m.conv_dim() * m.conv_k, None)?,
                     a: ld.floats(&blk("ssm_a"), m.nv, None)?,
@@ -891,6 +922,12 @@ impl Model {
                     up: ld.matrix(&n("ffn_up"), e, up_w, None)?,
                     down: ld.matrix(&n("ffn_down"), ff, e, None)?,
                 },
+                // Qwen 4: the shared expert; the routed ones are model/qwen4.rs's
+                Ffn::Experts { .. } if hp.family == Family::Qwen4 => FeedForward::Gated {
+                    gate: ld.matrix(&n("ffn_gate_shexp"), e, ff, None)?,
+                    up: ld.matrix(&n("ffn_up_shexp"), e, ff, None)?,
+                    down: ld.matrix(&n("ffn_down_shexp"), ff, e, None)?,
+                },
                 Ffn::Experts { n: ne, .. } => FeedForward::Experts {
                     router: ld.floats(&n("ffn_gate_inp"), e * ne, None)?,
                     gate: ld.experts(&n("ffn_gate_exps"), e, ff, ne)?,
@@ -898,11 +935,18 @@ impl Model {
                     down: ld.experts(&n("ffn_down_exps"), ff, e, ne)?,
                 },
             };
+            // Qwen 4: the hyper-connection mixers' grouped norms ([hc][e]) stand in for the layer norms
+            let (attn_norm, ffn_norm) = if hp.family == Family::Qwen4 {
+                let w = qwen4::hc_count(&gguf)? * e;
+                (ld.norm(&blk("hc_attn_norm"), w)?, ld.norm(&blk("hc_ffn_norm"), w)?)
+            } else {
+                (ld.norm(&blk("attn_norm"), e)?, ld.norm(&blk(if hp.family == Family::Qwen35 { "post_attention_norm" } else { "ffn_norm" }), e)?)
+            };
             layers.push(Layer {
-                attn_norm: ld.norm(&blk("attn_norm"), e)?,
+                attn_norm,
                 mixer,
                 post_attn: if gemma { Some(ld.norm(&blk("post_attention_norm"), e)?) } else { None },
-                ffn_norm: ld.norm(&blk(if hp.family == Family::Qwen35 { "post_attention_norm" } else { "ffn_norm" }), e)?,
+                ffn_norm,
                 ffn,
                 post_ffn: if gemma { Some(ld.norm(&blk("post_ffw_norm"), e)?) } else { None },
                 cpu: cpu_share,
@@ -912,11 +956,18 @@ impl Model {
             let t = ld.info("token_embd.weight")?;
             (t.ty, gguf.read(&t)?)
         };
+        let mut q4 = if hp.family == Family::Qwen4 { Some(Box::new(qwen4::Q4::load(&mut ld, &gguf, &hp)?)) } else { None };
         let zeros = {
             let bytes = hp.ssm.map_or(4, |m| (m.nv * m.dk * m.dv).max(m.conv_dim() * (m.conv_k - 1)) * 4);
+            let bytes = bytes.max(q4.as_ref().map_or(0, |q| q.state_bytes()));
             ld.put(&vec![0u8; bytes])?
         };
         marks.push(("layers", ld.vram_bytes));
+        // last: the expert cache takes whatever VRAM is left
+        if let Some(q) = q4.as_mut() {
+            q.alloc_cache(&mut ld, &hp)?;
+            marks.push(("expert cache", ld.vram_bytes));
+        }
         if std::env::var_os("VULCAN_VRAM_REPORT").is_some() {
             let mut prev = 0;
             let parts: Vec<String> = marks.iter().map(|&(k, v)| (k, v - std::mem::replace(&mut prev, v))).map(|(k, v)| format!("{k} {:.1}", v as f64 / 1048576.0)).collect();
@@ -968,6 +1019,7 @@ impl Model {
             cpu_layers,
             profile: None,
             timing: Timing::default(),
+            q4,
         })
     }
 
@@ -1113,6 +1165,9 @@ impl Model {
     /// Zero every delta layer's conv tail and state.
     fn reset_state(&mut self) -> Result<()> {
         let mut r = Rec::begin(&self.gpu, self.cb, None)?;
+        if let Some(q) = &self.q4 {
+            q.reset(&mut r, &self.zeros);
+        }
         for l in &self.layers {
             if let Mixer::Delta(d) = &l.mixer {
                 for b in [&d.conv_state, &d.s_state] {
@@ -1512,7 +1567,7 @@ impl Model {
                 r.dispatch(
                     self.k.combine.as_ref().expect("combine kernel"),
                     &[s.experts_out.all(), s.expert_weights.all(), s.tmp.all()],
-                    &[e as u32],
+                    &[e as u32, used as u32],
                     [e.div_ceil(64) as u32, n as u32, 1],
                 );
                 r.barrier();
@@ -1521,8 +1576,138 @@ impl Model {
         }
     }
 
+    /// Record layer `il`'s token mixer (attention or delta rule) on `s.hn`;
+    /// its output is in `s.ao`. Returns the output projection still to apply.
+    fn record_mixer<'a>(&self, r: &mut Rec, l: &'a Layer, il: usize, n: usize, pos0: usize) -> &'a Matrix {
+        let hp = &self.hp;
+        let s = &self.s;
+        let (nh, nkv, hd) = (hp.n_head, hp.n_kv, hp.head_dim);
+        let (qw, kw) = (nh * hd, nkv * hd);
+        let n_total = pos0 + n;
+        let cap = self.n_ctx as u32;
+        let (table, window) = hp.layer(il);
+        let window_u = window.map_or(u32::MAX, |w| w as u32);
+        let visible = window.map_or(n_total, |w| n_total.min(w + n));
+        let (fa_gs, att_slices) = attn_splits(visible, nkv, nh / nkv, n);
+        let flash_k = &self.k.flash.iter().find(|(g, _)| *g == fa_gs).expect("flash kernel").1;
+        let hn = s.hn.all();
+        match &l.mixer {
+            Mixer::Attn(aw) => {
+            let [q, k, v] = &aw.qkv;
+            let rope = s.rope.at((table * N_BATCH * hp.rope_dim * 4) as u64);
+            // Decode only: prefill slices Q/K/V many ways, and summing them
+            // per head here measured ~1% slower than the parallel reduce.
+            if n == 1 && !hp.attn_gate && aw.qk_norm.is_none() && !self.no_fuse_store {
+                // Q, K, V partials stay in part; the store kernel sums the
+                // slices, adds the bias, rotates and writes the cache.
+                let nt = WIDTHS[WIDTHS.iter().position(|&w| w >= n).expect("chunk larger than N_BATCH")];
+                let mut off = 0usize;
+                let mut jobs = Vec::new();
+                for (m, mode, dst, heads) in [(q, 0u32, &s.q, nh), (k, 1, &aw.kc, nkv), (v, 2, &aw.vc, nkv)] {
+                    let (bps, ns) = slices_for(m.rows, m.cols, n > 1);
+                    self.mm_dispatch(r, m, hn, s.part.at((off * 4) as u64), n, bps, ns);
+                    jobs.push((mode, dst, heads, ns, off));
+                    off += ns * nt * m.rows;
+                }
+                r.barrier();
+                for (i, (mode, dst, heads, ns, off)) in jobs.into_iter().enumerate() {
+                    let bias = aw.bias.as_ref().map(|b| &b[i]);
+                    r.dispatch(
+                        &self.k.store,
+                        &[s.part.all(), rope, dst.all(), bias.unwrap_or(&s.q).all()],
+                        &[mode, heads as u32, hd as u32, pos0 as u32, cap, (hp.rope_dim / 2) as u32, ns as u32, off as u32, n as u32, bias.is_some() as u32],
+                        [heads as u32, n as u32, 1],
+                    );
+                }
+            } else {
+                let q_out = if hp.attn_gate { &s.qg } else { &s.q };
+                self.matmuls(r, &[(q, hn, q_out), (k, hn, &s.k), (v, hn, &s.v)], n);
+                if hp.attn_gate {
+                    let total = n * nh * hd;
+                    r.dispatch(
+                        self.k.qsplit.as_ref().expect("qsplit kernel"),
+                        &[s.qg.all(), s.q.all(), s.agate.all()],
+                        &[total as u32, hd as u32],
+                        [total.div_ceil(64) as u32, 1, 1],
+                    );
+                    r.barrier();
+                }
+                if let Some(bias) = &aw.bias {
+                    for (y, b, w) in [(&s.q, &bias[0], qw), (&s.k, &bias[1], kw), (&s.v, &bias[2], kw)] {
+                        self.elt(r, 2, y, b, y, n * w, (w / 4, 0.0));
+                    }
+                    r.barrier();
+                }
+                if let Some([wq, wk]) = &aw.qk_norm {
+                    self.norm(r, &s.q, wq, None, &s.q, hd, 0, n * nh);
+                    self.norm(r, &s.k, wk, None, &s.k, hd, 0, n * nkv);
+                    r.barrier();
+                }
+                for (mode, src, dst, heads) in [(0u32, &s.q, &s.q, nh), (1, &s.k, &aw.kc, nkv), (2, &s.v, &aw.vc, nkv)] {
+                    r.dispatch(
+                        &self.k.store,
+                        &[src.all(), rope, dst.all(), src.all()],
+                        &[mode, heads as u32, hd as u32, pos0 as u32, cap, (hp.rope_dim / 2) as u32, 1, 0, n as u32, 0],
+                        [heads as u32, n as u32, 1],
+                    );
+                }
+            }
+            r.barrier();
+            let dst = if att_slices == 1 { &s.ao } else { &s.part };
+            r.dispatch(
+                flash_k,
+                &[s.q.all(), aw.kc.all(), aw.vc.all(), dst.all(), s.attn_ml.all(), s.gap.all()],
+                &[nh as u32, pos0 as u32, cap, att_slices as u32, n as u32, window_u, hp.attn_scale.to_bits()],
+                [att_slices as u32, (nkv * fa_gs) as u32, n as u32],
+            );
+            r.barrier();
+            if att_slices > 1 {
+                r.dispatch(
+                    &self.k.flash_combine,
+                    &[s.part.all(), s.attn_ml.all(), s.ao.all()],
+                    &[nh as u32, att_slices as u32, n as u32],
+                    [nh as u32, n as u32, 1],
+                );
+                r.barrier();
+            }
+            if hp.attn_gate {
+                self.elt(r, 6, &s.ao, &s.agate, &s.ao, n * qw, (0, 0.0));
+                r.barrier();
+            }
+                &aw.wo
+            }
+            Mixer::Delta(dw) => {
+                let m = hp.ssm.expect("recurrent layer without SSM geometry");
+                self.matmuls(
+                    r,
+                    &[(&dw.qkv, hn, &s.dqkv), (&dw.z, hn, &s.dz), (&dw.alpha, hn, &s.dalpha), (&dw.beta, hn, &s.dbeta)],
+                    n,
+                );
+                r.dispatch(
+                    self.k.conv.as_ref().expect("conv kernel"),
+                    &[s.dqkv.all(), dw.conv.all(), dw.conv_state.all()],
+                    &[m.conv_dim() as u32, n as u32],
+                    [m.conv_dim().div_ceil(64) as u32, 1, 1],
+                );
+                r.barrier();
+                r.dispatch(
+                    self.k.delta.as_ref().expect("delta kernel"),
+                    &[s.dqkv.all(), s.dalpha.all(), s.dbeta.all(), s.dz.all(), dw.a.all(), dw.dt.all(), dw.norm.all(), dw.s_state.all(), s.ao.all()],
+                    &[n as u32, m.nk as u32, m.nv as u32, hp.norm_eps.to_bits()],
+                    [m.nv as u32, 1, 1],
+                );
+                r.barrier();
+                &dw.out
+            }
+    }
+    }
+
     /// `rows`: chunk positions whose output-normed hidden state is copied to `hidden_rb`.
     fn eval_chunk(&mut self, tokens: &[u32], want_logits: bool, rows: &[usize], gaps: &[[u32; 4]]) -> Result<()> {
+        if self.q4.is_some() {
+            ensure!(gaps.is_empty() && rows.is_empty(), "Qwen 4 evaluates plain token runs only");
+            return self.eval_chunk_q4(tokens, want_logits);
+        }
         let t_in = std::time::Instant::now();
         self.write_inputs(tokens, gaps)?;
         self.timing.inputs += t_in.elapsed();
@@ -1531,140 +1716,22 @@ impl Model {
         let n = tokens.len();
         let pos0 = self.n_past();
         let hp = &self.hp;
-        let (e, nh, nkv, hd) = (hp.n_embd, hp.n_head, hp.n_kv, hp.head_dim);
-        let (qw, kw) = (nh * hd, nkv * hd);
+        let e = hp.n_embd;
         let s = &self.s;
         let prof_qp = self.profile.as_ref().map(|p| p.0);
         let mut r = begin_segment(&self.gpu, self.cb, prof_qp, self.timing.span)?;
         r.copy(s.embd_in.all(), s.h.all(), (n * e * 4) as u64);
         r.copy(s.rope_in.all(), s.rope.all(), (hp.ropes.len() * N_BATCH * hp.rope_dim * 4) as u64);
 
-        let n_total = pos0 + n;
-        let cap = self.n_ctx as u32;
         // hn already holds this layer's attention-normed input (written by the
         // previous layer's fused add_norm)
         let mut hn_ready = false;
         for (il, l) in self.layers.iter().enumerate() {
-            let (table, window) = hp.layer(il);
-            let window_u = window.map_or(u32::MAX, |w| w as u32);
-            let visible = window.map_or(n_total, |w| n_total.min(w + n));
-            let (fa_gs, att_slices) = attn_splits(visible, nkv, nh / nkv, n);
-            let flash_k = &self.k.flash.iter().find(|(g, _)| *g == fa_gs).expect("flash kernel").1;
-
             if !hn_ready {
                 self.norm(&mut r, &s.h, &l.attn_norm.w, l.attn_norm.bias.as_ref(), &s.hn, e, 0, n);
                 r.barrier();
             }
-            let hn = s.hn.all();
-            let wo = match &l.mixer {
-                Mixer::Attn(aw) => {
-                let [q, k, v] = &aw.qkv;
-                let rope = s.rope.at((table * N_BATCH * hp.rope_dim * 4) as u64);
-                // Decode only: prefill slices Q/K/V many ways, and summing them
-                // per head here measured ~1% slower than the parallel reduce.
-                if n == 1 && !hp.attn_gate && aw.qk_norm.is_none() && !self.no_fuse_store {
-                    // Q, K, V partials stay in part; the store kernel sums the
-                    // slices, adds the bias, rotates and writes the cache.
-                    let nt = WIDTHS[WIDTHS.iter().position(|&w| w >= n).expect("chunk larger than N_BATCH")];
-                    let mut off = 0usize;
-                    let mut jobs = Vec::new();
-                    for (m, mode, dst, heads) in [(q, 0u32, &s.q, nh), (k, 1, &aw.kc, nkv), (v, 2, &aw.vc, nkv)] {
-                        let (bps, ns) = slices_for(m.rows, m.cols, n > 1);
-                        self.mm_dispatch(&mut r, m, hn, s.part.at((off * 4) as u64), n, bps, ns);
-                        jobs.push((mode, dst, heads, ns, off));
-                        off += ns * nt * m.rows;
-                    }
-                    r.barrier();
-                    for (i, (mode, dst, heads, ns, off)) in jobs.into_iter().enumerate() {
-                        let bias = aw.bias.as_ref().map(|b| &b[i]);
-                        r.dispatch(
-                            &self.k.store,
-                            &[s.part.all(), rope, dst.all(), bias.unwrap_or(&s.q).all()],
-                            &[mode, heads as u32, hd as u32, pos0 as u32, cap, (hp.rope_dim / 2) as u32, ns as u32, off as u32, n as u32, bias.is_some() as u32],
-                            [heads as u32, n as u32, 1],
-                        );
-                    }
-                } else {
-                    let q_out = if hp.attn_gate { &s.qg } else { &s.q };
-                    self.matmuls(&mut r, &[(q, hn, q_out), (k, hn, &s.k), (v, hn, &s.v)], n);
-                    if hp.attn_gate {
-                        let total = n * nh * hd;
-                        r.dispatch(
-                            self.k.qsplit.as_ref().expect("qsplit kernel"),
-                            &[s.qg.all(), s.q.all(), s.agate.all()],
-                            &[total as u32, hd as u32],
-                            [total.div_ceil(64) as u32, 1, 1],
-                        );
-                        r.barrier();
-                    }
-                    if let Some(bias) = &aw.bias {
-                        for (y, b, w) in [(&s.q, &bias[0], qw), (&s.k, &bias[1], kw), (&s.v, &bias[2], kw)] {
-                            self.elt(&mut r, 2, y, b, y, n * w, (w / 4, 0.0));
-                        }
-                        r.barrier();
-                    }
-                    if let Some([wq, wk]) = &aw.qk_norm {
-                        self.norm(&mut r, &s.q, wq, None, &s.q, hd, 0, n * nh);
-                        self.norm(&mut r, &s.k, wk, None, &s.k, hd, 0, n * nkv);
-                        r.barrier();
-                    }
-                    for (mode, src, dst, heads) in [(0u32, &s.q, &s.q, nh), (1, &s.k, &aw.kc, nkv), (2, &s.v, &aw.vc, nkv)] {
-                        r.dispatch(
-                            &self.k.store,
-                            &[src.all(), rope, dst.all(), src.all()],
-                            &[mode, heads as u32, hd as u32, pos0 as u32, cap, (hp.rope_dim / 2) as u32, 1, 0, n as u32, 0],
-                            [heads as u32, n as u32, 1],
-                        );
-                    }
-                }
-                r.barrier();
-                let dst = if att_slices == 1 { &s.ao } else { &s.part };
-                r.dispatch(
-                    flash_k,
-                    &[s.q.all(), aw.kc.all(), aw.vc.all(), dst.all(), s.attn_ml.all(), s.gap.all()],
-                    &[nh as u32, pos0 as u32, cap, att_slices as u32, n as u32, window_u, hp.attn_scale.to_bits()],
-                    [att_slices as u32, (nkv * fa_gs) as u32, n as u32],
-                );
-                r.barrier();
-                if att_slices > 1 {
-                    r.dispatch(
-                        &self.k.flash_combine,
-                        &[s.part.all(), s.attn_ml.all(), s.ao.all()],
-                        &[nh as u32, att_slices as u32, n as u32],
-                        [nh as u32, n as u32, 1],
-                    );
-                    r.barrier();
-                }
-                if hp.attn_gate {
-                    self.elt(&mut r, 6, &s.ao, &s.agate, &s.ao, n * qw, (0, 0.0));
-                    r.barrier();
-                }
-                    &aw.wo
-                }
-                Mixer::Delta(dw) => {
-                    let m = hp.ssm.expect("recurrent layer without SSM geometry");
-                    self.matmuls(
-                        &mut r,
-                        &[(&dw.qkv, hn, &s.dqkv), (&dw.z, hn, &s.dz), (&dw.alpha, hn, &s.dalpha), (&dw.beta, hn, &s.dbeta)],
-                        n,
-                    );
-                    r.dispatch(
-                        self.k.conv.as_ref().expect("conv kernel"),
-                        &[s.dqkv.all(), dw.conv.all(), dw.conv_state.all()],
-                        &[m.conv_dim() as u32, n as u32],
-                        [m.conv_dim().div_ceil(64) as u32, 1, 1],
-                    );
-                    r.barrier();
-                    r.dispatch(
-                        self.k.delta.as_ref().expect("delta kernel"),
-                        &[s.dqkv.all(), s.dalpha.all(), s.dbeta.all(), s.dz.all(), dw.a.all(), dw.dt.all(), dw.norm.all(), dw.s_state.all(), s.ao.all()],
-                        &[n as u32, m.nk as u32, m.nv as u32, hp.norm_eps.to_bits()],
-                        [m.nv as u32, 1, 1],
-                    );
-                    r.barrier();
-                    &dw.out
-                }
-            };
+            let wo = self.record_mixer(&mut r, l, il, n, pos0);
             if let Some(post) = &l.post_attn {
                 // Gemma 3 normalises the branch output before the residual add
                 self.matmuls(&mut r, &[(wo, s.ao.all(), &s.tmp)], n);
@@ -1864,6 +1931,12 @@ impl Model {
         ms.push(&a.wo);
         if let FeedForward::Gated { gate, up, down } = &l.ffn {
             ms.extend([gate, up, down]);
+        }
+        if let Some(Mixer::Delta(d)) = self.layers.iter().map(|l| &l.mixer).find(|m| matches!(m, Mixer::Delta(_))) {
+            ms.extend([&d.qkv, &d.z, &d.alpha, &d.beta, &d.out]);
+        }
+        if let Some(q) = &self.q4 {
+            ms.extend(q.bench_matrices());
         }
         ms.push(&self.output);
         let max_rows = ms.iter().map(|m| m.rows).max().unwrap_or(0);
@@ -2158,6 +2231,17 @@ impl Model {
 
 impl Drop for Model {
     fn drop(&mut self) {
+        if let Some(q) = &self.q4
+            && std::env::var_os("VULCAN_Q4_STATS").is_some()
+        {
+            qwen4::print_route_stats();
+            q.print_cache_stats();
+        }
+        // The expert cache's repack thread reads the mapped GGUF and writes
+        // GPU staging memory, both freed before `q4` itself is dropped.
+        if let Some(q) = &mut self.q4 {
+            q.stop_cache();
+        }
         // The process owns the device for its whole life; just make sure it is idle.
         unsafe {
             let _ = self.gpu.device.device_wait_idle();

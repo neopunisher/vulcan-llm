@@ -121,7 +121,7 @@ unsafe fn tile_dot(fmt: Fmt, tile: &[u8], n_blocks: usize, x: &[f32], out: &mut 
                         sc[lane][p] = (sa, sb, 0.0);
                     }
                 }
-                Fmt::Q80 => unreachable!("Q8_0 matrices are never offloaded to the CPU"),
+                Fmt::Q80 | Fmt::F16 | Fmt::F32 => unreachable!("Q8_0 and float matrices are never offloaded to the CPU"),
                 Fmt::Q40 => {
                     for j in 0..8 {
                         let d = f16::from_bits((word(r, j / 2) >> (16 * (j & 1))) as u16).to_f32();

@@ -6,6 +6,7 @@ mod gguf;
 mod kev;
 mod lfm2;
 mod model;
+mod moe_cpu;
 mod qwen35;
 mod repack;
 mod requant;
@@ -139,9 +140,32 @@ enum Cmd {
     Requant { input: PathBuf, output: PathBuf },
     /// Print token ids
     Tokenize { model: String, text: String },
+    /// Teacher-forced top-5 log-probabilities after the prompt and after each
+    /// forced token, one JSON line per step (for comparing against llama.cpp)
+    #[command(hide = true)]
+    Logprobs {
+        #[command(flatten)]
+        m: ModelArgs,
+        prompt: String,
+        /// comma-separated token ids to feed after the prompt
+        #[arg(long, default_value = "")]
+        force: String,
+    },
     /// Compile the matmul kernels only (for RADV_DEBUG=shaders)
     #[command(hide = true)]
     CompileMatmuls,
+    /// Time the CPU routed-expert FFN over every layer (no GPU)
+    #[command(hide = true)]
+    ExpBench {
+        model: String,
+        #[arg(long, default_value_t = 1)]
+        tokens: usize,
+        #[arg(long, default_value_t = 20)]
+        iters: usize,
+        /// route only to the first N experts of each layer (a cached working set)
+        #[arg(long, default_value_t = usize::MAX)]
+        hot: usize,
+    },
     /// Teacher-forced next-token agreement and KL of the q8 KV cache against f16, over a text file
     KvCmp {
         #[command(flatten)]
@@ -169,7 +193,7 @@ fn resolve(model: &str) -> Result<PathBuf> {
     let mut hits: Vec<_> = std::fs::read_dir(&dir)
         .with_context(|| format!("reading {dir}"))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "gguf"))
+        .filter(|p| p.extension().is_some_and(|e| e == "gguf") && !gguf::is_continuation(p))
         .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains(&needle)))
         .collect();
     hits.sort();
@@ -182,7 +206,7 @@ fn resolve(model: &str) -> Result<PathBuf> {
 
 fn load(a: &ModelArgs) -> Result<Engine> {
     let path = resolve(&a.model)?;
-    let name = path.file_stem().context("bad model path")?.to_string_lossy().to_lowercase();
+    let name = gguf::model_stem(&path).to_lowercase();
     let t0 = Instant::now();
     let g = gguf::Gguf::open(&path)?;
     let tok = Tokenizer::from_gguf(&g)?;
@@ -405,6 +429,26 @@ fn main() -> Result<()> {
         Cmd::Qwen35 { args } => qwen35::cli(&args),
         Cmd::Requant { input, output } => requant::requant(&input, &output),
         Cmd::KvCmp { m, file, n } => kv_cmp(m, &file, n),
+        Cmd::Logprobs { m, prompt, force } => {
+            let mut eng = load(&m)?;
+            let forced: Vec<u32> = force.split(',').filter(|t| !t.is_empty()).map(|t| t.trim().parse()).collect::<std::result::Result<_, _>>()?;
+            let mut logits = eng.model.eval(&eng.tok.prompt(&prompt)?)?;
+            for step in 0..=forced.len() {
+                let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let lse = max + logits.iter().map(|&l| ((l - max) as f64).exp()).sum::<f64>().ln() as f32;
+                let mut idx: Vec<usize> = (0..logits.len()).collect();
+                idx.select_nth_unstable_by(4, |&a, &b| logits[b].total_cmp(&logits[a]));
+                idx.truncate(5);
+                idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+                let top: Vec<String> = idx.iter().map(|&i| format!("[{i},{:.5}]", logits[i] - lse)).collect();
+                println!("{{\"step\":{step},\"top\":[{}],\"lse\":{lse}}}", top.join(","));
+                if step < forced.len() {
+                    logits = eng.model.eval(&[forced[step]])?;
+                }
+            }
+            Ok(())
+        }
+        Cmd::ExpBench { model, tokens, iters, hot } => moe_cpu::bench(&gguf::Gguf::open(&resolve(&model)?)?, tokens, iters, hot),
         Cmd::Tokenize { model, text } => {
             let tok = Tokenizer::from_gguf(&gguf::Gguf::open(&resolve(&model)?)?)?;
             println!("{:?}", tok.prompt(&text)?);

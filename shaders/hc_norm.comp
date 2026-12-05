@@ -1,0 +1,46 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Hyper-connections (Qwen 4): a token's residual is HC streams of E values,
+// res[t][s][:]. One workgroup of 4 waves per (stream, token) (one wave each
+// left decode with only HC waves on the card):
+//   mode 1 (combine): res[t][s] += 2 * sigmoid(inj[t][s]) * blk[t]
+//   mode 2 (init):    res[t][s]  = blk[t]
+// then, unless `skip_norm`, the grouped RMSNorm the next mixer reads:
+//   xn[t][s] = rmsnorm(res[t][s]) * w[s]
+layout(local_size_x = 256) in;
+shared float part[4];
+layout(set = 0, binding = 0) buffer R { vec4 res[]; };
+layout(set = 0, binding = 1) readonly buffer B { vec4 blk[]; };
+layout(set = 0, binding = 2) readonly buffer I { float inj[]; };
+layout(set = 0, binding = 3) readonly buffer W { vec4 w[]; };
+layout(set = 0, binding = 4) writeonly buffer XN { vec4 xn[]; };
+layout(push_constant) uniform P { uint n4; uint hc; uint mode; float eps; uint skip_norm; };
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    uint base = (t * hc + s) * n4;
+    float scale = mode == 1u ? 2.0 / (1.0 + exp(-inj[t * hc + s])) : 0.0;
+    float ss = 0.0;
+    for (uint i = lane; i < n4; i += 256u) {
+        vec4 v;
+        if (mode == 1u) {
+            v = res[base + i] + scale * blk[t * n4 + i];
+            res[base + i] = v;
+        } else if (mode == 2u) {
+            v = blk[t * n4 + i];
+            res[base + i] = v;
+        } else {
+            v = res[base + i];
+        }
+        ss += dot(v, v);
+    }
+    if (skip_norm != 0u) return;
+    ss = subgroupAdd(ss);
+    if (subgroupElect()) part[lane / gl_SubgroupSize] = ss;
+    barrier();
+    ss = 0.0;
+    for (uint i = 0; i < 256u / gl_SubgroupSize; i++) ss += part[i];
+    float r = inversesqrt(ss / float(n4 * 4u) + eps);
+    for (uint i = lane; i < n4; i += 256u) xn[base + i] = res[base + i] * r * w[s * n4 + i];
+}

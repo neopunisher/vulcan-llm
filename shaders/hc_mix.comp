@@ -1,0 +1,42 @@
+#version 450
+// Small elementwise steps of Qwen 4's hyper-connection mixers and MoE output.
+//  mode 0 (low rank): raw[t][0..lr+n_inj] from the down(+inject) matmul, scaled
+//         by 1/hc: lo[t][j] = silu(raw / hc) for j < lr, inj[t][k] = raw[lr+k] / hc
+//  mode 1 (mix):  y[t][i] = (1/hc) * sum_s xn[t][s][i] * sigmoid(g[t][s][i])
+//  mode 2 (moe):  y[t][i] = a[t][i] + sigmoid(gl[t * gs + go]) * b[t][i]
+//         (routed experts plus the gated shared expert)
+//  mode 3 (add):  y[t][i] = a[t][i] + b[t][i]
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) buffer Y { float y[]; };
+layout(set = 0, binding = 3) buffer Z { float z[]; };
+layout(push_constant) uniform P { uint mode; uint n_tok; uint e; uint hc; uint lr; uint n_inj; uint gs; uint go; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint t = gl_GlobalInvocationID.y;
+    if (t >= n_tok) return;
+    float inv = 1.0 / float(hc);
+    if (mode == 0u) {
+        uint w = lr + n_inj;
+        if (i >= w) return;
+        float v = a[t * w + i] * inv;
+        if (i < lr) y[t * lr + i] = v / (1.0 + exp(-v));
+        else z[t * n_inj + (i - lr)] = v;
+    } else if (mode == 1u) {
+        if (i >= e) return;
+        float acc = 0.0;
+        for (uint s = 0; s < hc; s++) {
+            uint k = (t * hc + s) * e + i;
+            acc += a[k] / (1.0 + exp(-b[k]));
+        }
+        y[t * e + i] = acc * inv;
+    } else if (mode == 3u) {
+        if (i >= e) return;
+        y[t * e + i] = a[t * e + i] + b[t * e + i];
+    } else {
+        if (i >= e) return;
+        float g = 1.0 / (1.0 + exp(-z[t * gs + go]));
+        y[t * e + i] = a[t * e + i] + g * b[t * e + i];
+    }
+}

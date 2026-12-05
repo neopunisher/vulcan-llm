@@ -17,6 +17,9 @@ pub enum Fmt {
     Q6K = 1,
     Q40 = 2,
     Q80 = 3,
+    /// unquantized, for small matrices stored as F16 / BF16 / F32 (converted to f16)
+    F16 = 4,
+    F32 = 5,
 }
 
 impl Fmt {
@@ -26,6 +29,8 @@ impl Fmt {
             GgmlType::Q6_K => Fmt::Q6K,
             GgmlType::Q4_0 => Fmt::Q40,
             GgmlType::Q8_0 => Fmt::Q80,
+            GgmlType::F16 | GgmlType::BF16 => Fmt::F16,
+            GgmlType::F32 => Fmt::F32,
             o => bail!("no matmul kernel for tensor type {o:?} (supported: Q4_K, Q6_K, Q4_0, Q8_0)"),
         })
     }
@@ -35,6 +40,8 @@ impl Fmt {
             Fmt::Q4K | Fmt::Q40 => 9,
             Fmt::Q6K => 14,
             Fmt::Q80 => 17,
+            Fmt::F16 => 32,
+            Fmt::F32 => 64,
         }
     }
     pub fn src_block_bytes(self) -> usize {
@@ -43,6 +50,9 @@ impl Fmt {
             Fmt::Q6K => 210,
             Fmt::Q40 => 8 * 18,
             Fmt::Q80 => 8 * 34,
+            // the loader hands these over already converted
+            Fmt::F16 => 512,
+            Fmt::F32 => 1024,
         }
     }
 }
@@ -59,6 +69,12 @@ fn put_nibble(w: &mut [u32; 4], i: usize, v: u8) {
 fn block_record(fmt: Fmt, src: &[u8], out: &mut [[u32; 4]]) {
     let le = |o: usize| u32::from_le_bytes(src[o..o + 4].try_into().unwrap());
     match fmt {
+        // record v holds values 4v..4v+3 (F32) or 8v..8v+7 (F16), in order
+        Fmt::F16 | Fmt::F32 => {
+            for (v, r) in out.iter_mut().enumerate() {
+                *r = [le(16 * v), le(16 * v + 4), le(16 * v + 8), le(16 * v + 12)];
+            }
+        }
         Fmt::Q40 => {
             // 8 x [d][16 nibble bytes: weight i low, weight i+16 high]
             out[0] = [0; 4];
@@ -138,39 +154,62 @@ fn block_record(fmt: Fmt, src: &[u8], out: &mut [[u32; 4]]) {
 /// Repack a whole `rows x cols` matrix into `out` (`packed_bytes` long), in parallel.
 pub fn repack(fmt: Fmt, rows: usize, cols: usize, src: &[u8], out: &mut [u8]) {
     let n_blocks = cols / BLOCK;
-    let sbb = fmt.src_block_bytes();
-    let rec = fmt.rec();
-    let tile_bytes = TILE * n_blocks * rec * 16;
+    let tile_bytes = TILE * n_blocks * fmt.rec() * 16;
     assert_eq!(out.len(), packed_bytes(fmt, rows, cols));
     let n_tiles = rows.div_ceil(TILE);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let per = n_tiles.div_ceil(threads).max(1);
     std::thread::scope(|s| {
         for (c, chunk) in out.chunks_mut(per * tile_bytes).enumerate() {
-            s.spawn(move || {
-                let mut recbuf = vec![[0u32; 4]; rec];
-                for (ti, tile) in chunk.chunks_mut(tile_bytes).enumerate() {
-                    let t = c * per + ti;
-                    for lane in 0..TILE {
-                        let row = t * TILE + lane;
-                        if row >= rows {
-                            continue;
-                        }
-                        for b in 0..n_blocks {
-                            let off = (row * n_blocks + b) * sbb;
-                            block_record(fmt, &src[off..off + sbb], &mut recbuf);
-                            for (v, words) in recbuf.iter().enumerate() {
-                                let at = ((b * rec + v) * TILE + lane) * 16;
-                                for (k, w) in words.iter().enumerate() {
-                                    tile[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
-                                }
-                            }
-                        }
-                    }
-                }
-            });
+            s.spawn(move || repack_tiles(fmt, rows, n_blocks, src, chunk, c * per));
         }
     });
+}
+
+/// `repack` on the calling thread (for many small matrices at once).
+pub fn repack_serial(fmt: Fmt, rows: usize, cols: usize, src: &[u8], out: &mut [u8]) {
+    assert_eq!(out.len(), packed_bytes(fmt, rows, cols));
+    repack_tiles(fmt, rows, cols / BLOCK, src, out, 0);
+}
+
+/// Fill `out` with the tiles from `first_tile` on.
+fn repack_tiles(fmt: Fmt, rows: usize, n_blocks: usize, src: &[u8], out: &mut [u8], first_tile: usize) {
+    let sbb = fmt.src_block_bytes();
+    let rec = fmt.rec();
+    let tile_bytes = TILE * n_blocks * rec * 16;
+    let mut recbuf = vec![[0u32; 4]; rec];
+    for (ti, tile) in out.chunks_mut(tile_bytes).enumerate() {
+        let t = first_tile + ti;
+        for lane in 0..TILE {
+            let row = t * TILE + lane;
+            if row >= rows {
+                continue;
+            }
+            for b in 0..n_blocks {
+                let off = (row * n_blocks + b) * sbb;
+                block_record(fmt, &src[off..off + sbb], &mut recbuf);
+                for (v, words) in recbuf.iter().enumerate() {
+                    let at = ((b * rec + v) * TILE + lane) * 16;
+                    for (k, w) in words.iter().enumerate() {
+                        tile[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Unquantized source data in the byte form `repack` expects for `Fmt::F16` /
+/// `Fmt::F32`: F32 stays F32 (or becomes f16), F16 and BF16 become f16.
+pub fn float_source(ty: GgmlType, src: &[u8], to: Fmt) -> Result<Vec<u8>> {
+    let n = src.len() / ty.block().1;
+    let mut f = vec![0f32; n];
+    dequantize_row(ty, src, &mut f)?;
+    Ok(match to {
+        Fmt::F32 => f.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        Fmt::F16 => f.iter().flat_map(|v| f16::from_f32(*v).to_le_bytes()).collect(),
+        o => bail!("{o:?} is not a float format"),
+    })
 }
 
 /// Reference decoder for the *original* ggml layout: used for token embeddings
@@ -231,6 +270,27 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<()> {
                     let q = (lo | (hi << 4)) as i32 - 32;
                     y[pos] = d * (b[192 + pos / 16] as i8) as f32 * q as f32;
                 }
+            }
+        }
+        GgmlType::IQ4_NL => {
+            // like Q4_0, but the nibble indexes a non-linear table
+            const K: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+            for (b, y) in src.chunks_exact(18).zip(out.chunks_exact_mut(32)) {
+                let d = h(b, 0);
+                for i in 0..16 {
+                    y[i] = d * K[(b[2 + i] & 15) as usize] as f32;
+                    y[i + 16] = d * K[(b[2 + i] >> 4) as usize] as f32;
+                }
+            }
+        }
+        GgmlType::F16 => {
+            for (o, c) in out.iter_mut().zip(src.chunks_exact(2)) {
+                *o = f16::from_le_bytes([c[0], c[1]]).to_f32();
+            }
+        }
+        GgmlType::BF16 => {
+            for (o, c) in out.iter_mut().zip(src.chunks_exact(2)) {
+                *o = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
             }
         }
         o => bail!("cannot dequantize {o:?}"),

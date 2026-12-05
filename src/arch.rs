@@ -15,6 +15,10 @@ pub enum Family {
     GraniteMoe,
     /// Qwen3.5: Gated DeltaNet layers with a full-attention layer every `interval`
     Qwen35,
+    /// Qwen 4 (`qwen4exp`): Qwen3.5's hybrid with hyper-connections (several
+    /// residual streams), routed + shared experts, n-gram embeddings and sparse
+    /// attention. See model/qwen4.rs.
+    Qwen4,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,6 +122,7 @@ impl Arch {
             "gemma3" => Family::Gemma3,
             "granitemoe" => Family::GraniteMoe,
             "qwen35" => Family::Qwen35,
+            "qwen4exp" => Family::Qwen4,
             o => bail!("unsupported architecture {o}"),
         };
         let key = |k: &str| format!("{name}.{k}");
@@ -136,6 +141,7 @@ impl Arch {
             Family::Nemotron => Ffn::ReluSquared,
             Family::Phi3 => Ffn::FusedGate,
             Family::Gemma3 => Ffn::GeluGate,
+            Family::Qwen4 => Ffn::Experts { n: u("expert_count")?, used: u("expert_used_count")? },
             Family::GraniteMoe => {
                 ensure!(u("expert_shared_feed_forward_length").unwrap_or(0) == 0, "shared experts are not supported");
                 Ffn::Experts { n: u("expert_count")?, used: u("expert_used_count")? }
@@ -183,7 +189,7 @@ impl Arch {
             family,
             n_layer: u("block_count")?,
             n_embd,
-            n_ff: u("feed_forward_length")?,
+            n_ff: if family == Family::Qwen4 { u("expert_feed_forward_length")? } else { u("feed_forward_length")? },
             n_head,
             n_kv,
             head_dim,
@@ -204,7 +210,7 @@ impl Arch {
             residual_scale: f("residual_scale").unwrap_or(1.0),
             // Phi-3 files carry a window that llama.cpp also ignores.
             window: if family == Family::Gemma3 { u("attention.sliding_window").ok() } else { None },
-            ssm: if family == Family::Qwen35 {
+            ssm: if matches!(family, Family::Qwen35 | Family::Qwen4) {
                 let nv = u("ssm.time_step_rank")?;
                 Some(Ssm {
                     conv_k: u("ssm.conv_kernel")?,
@@ -217,7 +223,7 @@ impl Arch {
             } else {
                 None
             },
-            attn_gate: family == Family::Qwen35,
+            attn_gate: matches!(family, Family::Qwen35 | Family::Qwen4),
         };
         if let Some(m) = a.ssm {
             ensure!(m.dk == 128 && m.dv == 128, "delta-rule head sizes {}x{} unsupported (128x128 only)", m.dk, m.dv);

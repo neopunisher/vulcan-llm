@@ -33,7 +33,14 @@ enum Template {
 }
 
 enum Kind {
-    Bpe { pre: Vec<Regex>, ranks: HashMap<(String, String), u32>, byte_to_char: [char; 256], char_to_byte: HashMap<char, u8> },
+    Bpe {
+        pre: Vec<Regex>,
+        ranks: HashMap<(String, String), u32>,
+        byte_to_char: [char; 256],
+        char_to_byte: HashMap<char, u8>,
+        /// a pre-token that is itself in the vocabulary is emitted whole, without merges (llama.cpp's ignore_merges)
+        whole_words: bool,
+    },
     Spm { scores: Vec<f32>, add_space_prefix: bool },
 }
 
@@ -115,7 +122,7 @@ impl Tokenizer {
                 let patterns: Vec<&str> = match pre {
                     "llama-bpe" | "lfm2" => vec![LLAMA3_PRE],
                     "qwen2" => vec![QWEN2_PRE],
-                    "qwen35" => vec![QWEN35_PRE],
+                    "qwen35" | "qwen4" => vec![QWEN35_PRE],
                     "refact" => REFACT_PRE.to_vec(),
                     o => bail!("unsupported pre-tokenizer {o}"),
                 };
@@ -127,7 +134,7 @@ impl Tokenizer {
                 let byte_to_char = byte_chars();
                 let char_to_byte = byte_to_char.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
                 let pre = patterns.into_iter().map(Regex::new).collect::<std::result::Result<_, _>>()?;
-                Kind::Bpe { pre, ranks, byte_to_char, char_to_byte }
+                Kind::Bpe { pre, ranks, byte_to_char, char_to_byte, whole_words: g.s("tokenizer.ggml.pre") == Some("qwen4") }
             }
             "llama" => {
                 let a = g.get("tokenizer.ggml.scores").and_then(Value::as_arr).context("missing token scores")?;
@@ -219,7 +226,7 @@ impl Tokenizer {
             return Ok(());
         }
         match &self.kind {
-            Kind::Bpe { pre, ranks, byte_to_char, .. } => {
+            Kind::Bpe { pre, ranks, byte_to_char, whole_words, .. } => {
                 let mut words = vec![text];
                 for re in pre {
                     let mut next = Vec::new();
@@ -240,6 +247,13 @@ impl Tokenizer {
                     words = next;
                 }
                 for word in words {
+                    if *whole_words {
+                        let mapped: String = word.bytes().map(|b| byte_to_char[b as usize]).collect();
+                        if let Some(&id) = self.ids.get(&mapped) {
+                            out.push(id);
+                            continue;
+                        }
+                    }
                     let mut parts: Vec<String> = word.bytes().map(|b| byte_to_char[b as usize].to_string()).collect();
                     while parts.len() > 1 {
                         let best = (0..parts.len() - 1)

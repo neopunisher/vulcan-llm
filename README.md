@@ -186,12 +186,65 @@ Other numbers, no llama.cpp comparison (it cannot load these):
 - Prefix cache: a 1048-token chat prompt that comes back after a different one
   costs 0.8 s instead of 4.3 s (1047 tokens restored from system RAM).
 
+## Qwen 4 (35B-A3B)
+
+`vulcan run /path/to/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf` (split files are
+read in place; give the first part). The file is 31 GB, about 56B parameters
+with the n-gram embedding table, so it is placed in three parts:
+
+- **GPU (2.8 GB):** everything dense. That covers the 40 layers' Gated DeltaNet and
+  attention mixers, the 4-stream hyper-connection mixers
+  (`shaders/hc_norm.comp`, `hc_mix.comp`), the router, the shared expert, the
+  per-layer n-gram embedding's gate and dilated conv (`ple.comp`,
+  `ple_conv.comp`) and the output head.
+- **CPU:** the 256 routed experts per layer (Q4_K, ~20 GB) are read in place from
+  the mapped GGUF, with AVX2 int8 dot products on Q8_K-quantized activations
+  (`src/moe_cpu.rs`), while the GPU runs the shared expert. The n-gram table
+  rows (IQ4_NL) are hashed and dequantized on the CPU, 16 rows per token.
+- **Expert cache (`src/model/expert_cache.rs`):** the VRAM left over (810
+  MiB, 12 experts per layer) holds each layer's most used experts, by use
+  counts that decay per token. Routing within one text is skewed (a layer's
+  top 16 experts take about half its choices). In decode, the cached experts
+  a token picks run on the GPU alongside the CPU's share. A background thread
+  repacks newcomers between tokens; their copies ride the next token's parallel
+  command buffers. `VULCAN_Q4_CACHE=<slots>` sets the size, 0 turns it off.
+
+Speed (`bench -p 512 -n 128`, interleaved runs): 73 tok/s prompt, 20.9 tok/s
+generation (17.2 with the cache off; the cache costs ~5% of prompt speed).
+Hit rate 45–52% of routed experts. A decode token is ~26 ms of GPU work and
+~17 ms of CPU experts, run back to back since each layer needs the previous
+one. Upstream llama.cpp on the CPU did 1–5 tok/s on the same box.
+
+Accuracy: teacher-forced over four prompts against llama.cpp (CPU), top-1
+agreement 90/96 and median |Δ log p| 0.11 nats. llama.cpp's own repacked vs
+plain CPU paths differ by 0.1–0.3 nats on this model: near-tied expert
+choices make it sensitive to summation order.
+
+Limits:
+
+- Context ≤ 2048. The full-attention layers use QSA (top-512 groups of 4
+  tokens), which is exactly dense attention up to 2048 tokens; beyond that
+  it is not implemented.
+- It needs the whole card, so `llama-server.service` (Llama 3.2 3B) can't
+  run beside it.
+- Expert speed depends on the page cache. On a cold or crowded cache, expert
+  reads go to disk and generation drops toward 11 tok/s.
+- MTP heads (speculative decoding) are not used.
+
+Diagnostics: `VULCAN_Q4_STATS=1` prints routing skew and the cache hit rate
+at exit. `VULCAN_Q4_DUMP=1` prints intermediates like `llama-eval-callback`.
+The hidden `vulcan exp-bench <model> [--hot N]` times the CPU experts alone.
+`vulcan logprobs <model> <prompt> --force ids` prints teacher-forced top-5
+log-probabilities for comparisons.
+
 ## Supported
 
-- Architectures: `llama`, `qwen2`, `qwen3`, `phi3`, `gemma3` (text only),
-  `nemotron`, `granitemoe`.
-- Weights: `Q4_K`, `Q6_K`, `Q4_0` matrices, `F32` vectors.
-- Tokenizers: byte-level BPE (Llama 3, Qwen2, Granite) and SentencePiece.
+- Architectures: `llama`, `qwen2`, `qwen3`, `qwen35`, `qwen4exp` (Qwen 4,
+  see above), `phi3`, `gemma3` (text only), `nemotron`, `granitemoe`.
+- Weights: `Q4_K`, `Q6_K`, `Q4_0`, `Q8_0` matrices; `F16`/`BF16`/`F32`
+  matrices (as f16 or f32); `F32` vectors; `IQ4_NL` for Qwen 4's n-gram
+  table. Split GGUFs (`-00001-of-0000N`).
+- Tokenizers: byte-level BPE (Llama 3, Qwen2/3.5/4, Granite) and SentencePiece.
 
 Anything else is rejected at load time with the reason.
 

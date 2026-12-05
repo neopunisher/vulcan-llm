@@ -118,16 +118,16 @@ struct Catalog {
 }
 
 fn stem(p: &Path) -> String {
-    p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default()
+    crate::gguf::model_stem(p).to_lowercase()
 }
 
 impl Catalog {
     /// (name, path, file size), the default model's alias first. Read on each
     /// call, so files added to the folder show up without a restart.
     fn list(&self) -> Vec<(String, PathBuf, u64)> {
-        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let size = |p: &Path| crate::gguf::model_size(p);
         let mut files: Vec<PathBuf> = std::fs::read_dir(&self.dir)
-            .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "gguf")).collect())
+            .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "gguf") && !crate::gguf::is_continuation(p)).collect())
             .unwrap_or_default();
         if !files.contains(&self.default) {
             files.push(self.default.clone());

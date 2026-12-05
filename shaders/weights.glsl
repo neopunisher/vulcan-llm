@@ -1,6 +1,6 @@
 // Decoding of the block records written by repack.rs, shared by the matmul
 // kernels. The including shader declares:
-//   FMT (0 = Q4_K, 1 = Q6_K, 2 = Q4_0, 3 = Q8_0), buffer `uvec4 WBUF[]`, and a macro
+//   FMT (0 = Q4_K, 1 = Q6_K, 2 = Q4_0, 3 = Q8_0, 4 = F16, 5 = F32), buffer `uvec4 WBUF[]`, and a macro
 //   EMIT(col, a0..a7) that consumes 32 dequantized weights starting at vec4
 //   column `col` of the block.
 
@@ -18,6 +18,12 @@ vec4 bytes4(uint v) {
 
 // Dequantize 32 weights once (w = byte * scale + offset). `lo`/`hi` hold
 // weights 0..15 / 16..31, one per byte.
+#ifdef EMIT16
+#define EMIT32(col, a0, a1, a2, a3, a4, a5, a6, a7) { EMIT16(col, a0, a1, a2, a3) EMIT16(col + 4u, a4, a5, a6, a7) }
+#else
+#define EMIT32(col, a0, a1, a2, a3, a4, a5, a6, a7) EMIT(col, a0, a1, a2, a3, a4, a5, a6, a7)
+#endif
+
 #ifdef EMIT16
 // Two halves of 16 weights, each consumed before the next is dequantized:
 // fewer live registers, so more waves per SIMD to hide activation loads.
@@ -41,7 +47,7 @@ vec4 bytes4(uint v) {
 }
 #endif
 
-uint record_size() { return FMT == 1u ? 14u : (FMT == 3u ? 17u : 9u); }
+uint record_size() { return FMT == 1u ? 14u : (FMT == 3u ? 17u : (FMT == 4u ? 32u : (FMT == 5u ? 64u : 9u))); }
 
 // `base`: uvec4 index of this lane's record; `b`: block (256 columns) index.
 #define BLOCK_DOT(base, b) { \
@@ -83,6 +89,25 @@ uint record_size() { return FMT == 1u ? 14u : (FMT == 3u ? 17u : 9u); }
             vec2 pair = unpackHalf2x16(h[j / 2u]); \
             float d = (j & 1u) == 0u ? pair.x : pair.y; \
             DOT32(n & M4, (n >> 4) & M4, d, -8.0 * d, d, -8.0 * d, b * 64u + j * 8u) \
+        } \
+    } else if (FMT == 4u) { \
+        for (uint j = 0; j < 8u; j++) { \
+            uvec4 r0 = WBUF[base + (4u * j) * 64u], r1 = WBUF[base + (4u * j + 1u) * 64u]; \
+            uvec4 r2 = WBUF[base + (4u * j + 2u) * 64u], r3 = WBUF[base + (4u * j + 3u) * 64u]; \
+            EMIT32(b * 64u + j * 8u, \
+                vec4(unpackHalf2x16(r0.x), unpackHalf2x16(r0.y)), vec4(unpackHalf2x16(r0.z), unpackHalf2x16(r0.w)), \
+                vec4(unpackHalf2x16(r1.x), unpackHalf2x16(r1.y)), vec4(unpackHalf2x16(r1.z), unpackHalf2x16(r1.w)), \
+                vec4(unpackHalf2x16(r2.x), unpackHalf2x16(r2.y)), vec4(unpackHalf2x16(r2.z), unpackHalf2x16(r2.w)), \
+                vec4(unpackHalf2x16(r3.x), unpackHalf2x16(r3.y)), vec4(unpackHalf2x16(r3.z), unpackHalf2x16(r3.w))) \
+        } \
+    } else if (FMT == 5u) { \
+        for (uint j = 0; j < 8u; j++) { \
+            uint o_ = base + (8u * j) * 64u; \
+            EMIT32(b * 64u + j * 8u, \
+                uintBitsToFloat(WBUF[o_]), uintBitsToFloat(WBUF[o_ + 64u]), \
+                uintBitsToFloat(WBUF[o_ + 128u]), uintBitsToFloat(WBUF[o_ + 192u]), \
+                uintBitsToFloat(WBUF[o_ + 256u]), uintBitsToFloat(WBUF[o_ + 320u]), \
+                uintBitsToFloat(WBUF[o_ + 384u]), uintBitsToFloat(WBUF[o_ + 448u])) \
         } \
     } else { \
         uvec4 h = WBUF[base]; \
