@@ -282,6 +282,9 @@ pub struct Model {
     /// places them (`place_slot`). Slots' cached ranges never overlap: writing
     /// over another slot's positions drops them from it.
     pub n_slots: usize,
+    /// Most tokens one sequence may hold: n_ctx, or less for Qwen 4 (dense
+    /// attention), whose cache can then hold several such sequences.
+    pub seq_limit: usize,
     bases: Vec<usize>,
     /// tokens held by slots 1.. (index s-1)
     side: Vec<Vec<u32>>,
@@ -737,8 +740,9 @@ impl Model {
         let probe = Arch::from_gguf(&gguf, opts.n_ctx)?;
         let train = probe.n_ctx_train;
         let n_ctx = opts.n_ctx.clamp(64, train.max(64)).next_multiple_of(64);
-        // Qwen 4: dense attention is exact only up to where QSA would start selecting
-        let n_ctx = if probe.family == Family::Qwen4 { n_ctx.min(qwen4::DENSE_LIMIT) } else { n_ctx };
+        // Qwen 4: dense attention is exact only up to where QSA would start
+        // selecting, so each sequence stops there; the cache may hold several
+        let seq_limit = if probe.family == Family::Qwen4 { n_ctx.min(qwen4::DENSE_LIMIT) } else { n_ctx };
         let hp = Arch::from_gguf(&gguf, n_ctx)?;
         let (e, nh, nkv, hd, ff) = (hp.n_embd, hp.n_head, hp.n_kv, hp.head_dim, hp.n_ff);
         ensure!(!opts.kv_q8 || (hd % 32 == 0 && hd <= 256), "--kv q8 needs a head dimension that is a multiple of 32, at most 256 (this model: {hd})");
@@ -751,8 +755,7 @@ impl Model {
         let gpu_experts = if hp.family == Family::Qwen4 { 0 } else { n_experts };
         ensure!(gpu_experts <= 64, "more than 64 experts");
 
-        // Qwen 4's CPU experts and hyper-connection buffers serve one sequence
-        let n_slots = if hp.family == Family::Qwen4 { 1 } else { opts.n_slots.clamp(1, MAX_SLOTS) };
+        let n_slots = opts.n_slots.clamp(1, MAX_SLOTS);
         let gpu = Gpu::new()?;
         let mm = |fmt: Fmt| decode_kernel(&gpu, fmt, 0);
         let experts = |name, spv: &[u8], n_bind, extra: &[u32]| -> Result<Vec<Kernel>> {
@@ -871,7 +874,20 @@ impl Model {
         } else {
             0
         };
-        let part_len = [MAX_ATTN_SLICES * N_BATCH * qw, qkv_part, qkv_fused, part(e, qw.max(vd)), ffn_part, delta_part, q4_part].into_iter().max().unwrap_or(0);
+        // the output projection of a decode step's rows (one per stream): the
+        // few-token kernel slices it, and with a big vocabulary its partial
+        // sums outgrow everything else (Qwen 4 at 8 streams: 2 x 8 x 248k)
+        let out_part = (2..=n_slots)
+            .flat_map(|n| {
+                let nt = WIDTHS.into_iter().find(|&w| w >= n).expect("streams within N_BATCH");
+                [Fmt::Q4K, Fmt::Q6K, Fmt::Q40, Fmt::Q80].map(|f| match plan(f, hp.n_vocab, e, n).slices {
+                    1 => 0,
+                    k => k * nt * hp.n_vocab,
+                })
+            })
+            .max()
+            .unwrap_or(0);
+        let part_len = [MAX_ATTN_SLICES * N_BATCH * qw, qkv_part, qkv_fused, part(e, qw.max(vd)), ffn_part, delta_part, q4_part, out_part].into_iter().max().unwrap_or(0);
 
         let rope_floats = hp.ropes.len() * nb * hp.rope_dim;
         let s = Scratch {
@@ -1105,7 +1121,7 @@ impl Model {
             let t = ld.info("token_embd.weight")?;
             (t.ty, gguf.read(&t)?)
         };
-        let mut q4 = if hp.family == Family::Qwen4 { Some(Box::new(qwen4::Q4::load(&mut ld, &gguf, &hp)?)) } else { None };
+        let mut q4 = if hp.family == Family::Qwen4 { Some(Box::new(qwen4::Q4::load(&mut ld, &gguf, &hp, n_slots)?)) } else { None };
         let zeros = {
             let bytes = hp.ssm.map_or(4, |m| (m.nv * m.dk * m.dv).max(m.conv_dim() * (m.conv_k - 1)) * 4);
             let bytes = bytes.max(q4.as_ref().map_or(0, |q| q.state_bytes()));
@@ -1168,6 +1184,7 @@ impl Model {
             kv_q8: opts.kv_q8,
             no_fuse_store: std::env::var_os("VULCAN_NO_FUSE_STORE").is_some(),
             n_slots,
+            seq_limit,
             bases: vec![0; n_slots],
             side: vec![Vec::new(); n_slots - 1],
             prefix_cache: PrefixCache::default(),
@@ -1202,7 +1219,7 @@ impl Model {
 
     /// Tokens slot `s` may hold.
     pub fn slot_room(&self, s: usize) -> usize {
-        self.n_ctx - self.bases[s]
+        (self.n_ctx - self.bases[s]).min(self.seq_limit)
     }
 
     /// The tokens other slots hold in cache positions `lo..hi`: (slot, how
@@ -1348,6 +1365,9 @@ impl Model {
                 }
             }
         }
+        if let Some(r) = self.q4.as_ref().and_then(|q| q.state_range(s)) {
+            out.push(r);
+        }
         out
     }
 
@@ -1443,7 +1463,7 @@ impl Model {
     fn reset_state(&mut self, s: usize) -> Result<()> {
         let mut r = Rec::begin(&self.gpu, self.cb, None)?;
         if let Some(q) = &self.q4 {
-            q.reset(&mut r, &self.zeros);
+            q.reset(&mut r, &self.zeros, s);
         }
         for l in &self.layers {
             if let Mixer::Delta(d) = &l.mixer {
@@ -1500,8 +1520,8 @@ impl Model {
     /// instead of paying an n_vocab alloc + copy per token.
     pub fn eval_raw(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         ensure!(!tokens.is_empty(), "no tokens to evaluate");
-        if self.n_past() + tokens.len() > self.n_ctx {
-            bail!("context full: {} + {} tokens > {} (raise --ctx)", self.n_past(), tokens.len(), self.n_ctx);
+        if self.n_past() + tokens.len() > self.seq_limit {
+            bail!("context full: {} + {} tokens > {} (raise --ctx)", self.n_past(), tokens.len(), self.seq_limit);
         }
         let n_chunks = tokens.chunks(N_BATCH).len();
         for (i, chunk) in tokens.chunks(N_BATCH).enumerate() {
@@ -1991,12 +2011,6 @@ impl Model {
     fn eval_chunk(&mut self, tokens: &[u32], want_logits: bool, rows: &[usize], gaps: &[[u32; 4]]) -> Result<()> {
         let pos0 = self.n_past();
         let n = tokens.len();
-        if self.q4.is_some() {
-            ensure!(gaps.is_empty() && rows.is_empty(), "Qwen 4 does not support branched evaluation");
-            self.eval_chunk_q4(tokens, want_logits)?;
-            self.clobber(0, pos0, pos0 + n);
-            return Ok(());
-        }
         self.eval_core(tokens, pos0, gaps, &[0], n, pos0 + n, want_logits as usize, rows)?;
         self.history.extend_from_slice(tokens);
         self.clobber(0, pos0, pos0 + n);
@@ -2137,7 +2151,10 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     fn eval_core(&mut self, tokens: &[u32], pos0: usize, gaps: &[[u32; 4]], seqs: &[u32], tps: usize, visible: usize, n_logits: usize, rows: &[usize]) -> Result<()> {
         debug_assert_eq!(seqs.len() * tps, tokens.len());
-        ensure!(self.q4.is_none(), "Qwen 4 evaluates one sequence at a time");
+        if self.q4.is_some() {
+            ensure!(rows.is_empty(), "Qwen 4 does not return hidden states");
+            return self.eval_q4(tokens, pos0, gaps, seqs, tps, visible, n_logits);
+        }
         let t_in = std::time::Instant::now();
         self.write_inputs(tokens, pos0, gaps, seqs)?;
         self.timing.inputs += t_in.elapsed();

@@ -78,13 +78,15 @@ unsafe impl Send for Job {}
 
 impl ExpertCache {
     /// Allocate `slots` per layer (or as many as the free VRAM holds when
-    /// `slots` is None). Returns None when not even one fits.
-    pub fn new(ld: &mut Loader, experts: &[[TensorInfo; 3]], e: usize, ff: usize, used: usize, slots: Option<usize>) -> Result<Option<Self>> {
+    /// `slots` is None), serving up to `n_tok` tokens (one per decode stream)
+    /// per evaluation. Returns None when not even one fits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(ld: &mut Loader, experts: &[[TensorInfo; 3]], e: usize, ff: usize, used: usize, n_tok: usize, slots: Option<usize>) -> Result<Option<Self>> {
         let shape = [(ff, e), (ff, e), (e, ff)];
         let fmts: Vec<[Fmt; 3]> = experts.iter().map(|x| -> Result<[Fmt; 3]> { Ok([Fmt::from_type(x[0].ty)?, Fmt::from_type(x[1].ty)?, Fmt::from_type(x[2].ty)?]) }).collect::<Result<_>>()?;
         let bytes: Vec<[usize; 3]> = fmts.iter().map(|f| std::array::from_fn(|m| repack::packed_bytes(f[m], shape[m].0, shape[m].1))).collect();
         let per_slot: usize = bytes.iter().map(|b| b.iter().sum::<usize>()).sum();
-        let small = (3 * used * ff + used * e + e) * 4 + 4096;
+        let small = n_tok * (3 * used * ff + used * e + e) * 4 + 4096;
         let room = (ld.vram_left + ld.window_left).saturating_sub(VRAM_SLACK + small as u64) as usize;
         // a layer's three buffers must each fit one heap: keep one layer of margin
         let fit = room.saturating_sub(per_slot / experts.len() * 8) / per_slot;
@@ -101,7 +103,7 @@ impl ExpertCache {
         }
         ensure!(ld.host_bytes == host0, "expert cache spilled out of VRAM");
         let gpu = ld.gpu;
-        // unused slots compute with weight 0 on slot 0, so slot memory must hold finite values
+        // start from finite values in every slot
         unsafe {
             let cb = gpu.cmdbuf()?;
             let fence = gpu.fence()?;
@@ -125,13 +127,13 @@ impl ExpertCache {
             staging: gpu.alloc((swaps() * max_expert) as u64, Mem::Host)?,
             moe: [k(Fmt::Q4K)?, k(Fmt::Q6K)?],
             combine: gpu.kernel("moe_combine", spv!("combine"), 3, &[used as u32])?,
-            ids: gpu.alloc((used * 4) as u64, Mem::Host)?,
-            w: gpu.alloc((used * 4) as u64, Mem::Host)?,
-            gx: dev(ld, used * ff)?,
-            ux: dev(ld, used * ff)?,
-            mx: dev(ld, used * ff)?,
-            ox: dev(ld, used * e)?,
-            sum: dev(ld, e)?,
+            ids: gpu.alloc((n_tok * used * 4) as u64, Mem::Host)?,
+            w: gpu.alloc((n_tok * used * 4) as u64, Mem::Host)?,
+            gx: dev(ld, n_tok * used * ff)?,
+            ux: dev(ld, n_tok * used * ff)?,
+            mx: dev(ld, n_tok * used * ff)?,
+            ox: dev(ld, n_tok * used * e)?,
+            sum: dev(ld, n_tok * e)?,
             layers,
             hits: 0,
             routed: 0,
@@ -157,13 +159,14 @@ impl ExpertCache {
         }
     }
 
-    /// Split one token's experts into cached ones (written to `ids` / `w`,
-    /// padded with weight 0) and the rest, returned for the CPU.
-    pub fn split(&mut self, il: usize, sel: &[(usize, f32)]) -> Vec<(usize, f32)> {
+    /// Split token `t`'s experts into cached ones (written to its row of
+    /// `ids` / `w`, padded with NONE and weight 0, which the kernels skip)
+    /// and the rest, returned for the CPU.
+    pub fn split(&mut self, il: usize, t: usize, sel: &[(usize, f32)]) -> Vec<(usize, f32)> {
         let l = &self.layers[il];
-        let ids = unsafe { std::slice::from_raw_parts_mut(self.ids.ptr as *mut u32, sel.len()) };
-        let w = unsafe { std::slice::from_raw_parts_mut(self.w.ptr as *mut f32, sel.len()) };
-        ids.fill(0);
+        let ids = unsafe { std::slice::from_raw_parts_mut((self.ids.ptr as *mut u32).add(t * sel.len()), sel.len()) };
+        let w = unsafe { std::slice::from_raw_parts_mut((self.w.ptr as *mut f32).add(t * sel.len()), sel.len()) };
+        ids.fill(NONE);
         w.fill(0.0);
         let mut cpu = Vec::with_capacity(sel.len());
         let mut k = 0;

@@ -36,7 +36,9 @@ void main() {
     uint t = gl_WorkGroupID.z;
     uint lane = gl_LocalInvocationID.x;
     uint rec = record_size();
-    uint start = ids[t * K + slot] * w_stride;
+    uint id = ids[t * K + slot];
+    if (id == 0xFFFFFFFFu) return;  // an unused slot (Qwen 4's expert cache pads with these)
+    uint start = id * w_stride;
     xbase = t * x_tok + slot * x_slot;
     acc = 0.0;
     for (uint b = 0; b < n_blocks; b++) {

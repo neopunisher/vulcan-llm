@@ -312,13 +312,26 @@ agreement 90/96 and median |Δ log p| 0.11 nats. llama.cpp's own repacked vs
 plain CPU paths differ by 0.1–0.3 nats on this model: near-tied expert
 choices make it sensitive to summation order.
 
+Concurrent streams (`serve --parallel`, like the other models) decode as one
+batch: the GPU's dense part is read once per step for all of them, and each
+stream's cache hits run on the GPU while the CPU takes the rest. The CPU
+experts are the cost that grows, since streams on different topics pick
+different experts. `batchtest`, total tok/s: 1 stream 21, 2 streams 29,
+4 streams 41, 6–8 streams 51. Through the live server with real chat
+prompts: 18.5, 23 (2 clients), 29 (4), 37 (8). Each stream slot holds its
+own DeltaNet state and PLE conv history, so 8 slots leave the expert cache
+5 experts per layer instead of 12; single-stream speed did not measurably
+change. Batched output matches llama.cpp as well as a stream alone does
+(`logprobs --streams N`: 90/96 top-1, median 0.08 nats), but differs from
+it in the same chaotic way: different matmul kernels sum in another order.
+
 Limits:
 
-- Context ≤ 2048. The full-attention layers use QSA (top-512 groups of 4
-  tokens), which is exactly dense attention up to 2048 tokens; beyond that
-  it is not implemented.
-- It needs the whole card, so `llama-server.service` (Llama 3.2 3B) can't
-  run beside it.
+- Context ≤ 2048 per stream. The full-attention layers use QSA (top-512
+  groups of 4 tokens), which is exactly dense attention up to 2048 tokens;
+  beyond that it is not implemented. `-c` sizes the shared cache, so
+  `-c 8192` holds four full-length streams (more if they are shorter).
+- It needs the whole card: nothing else can use the GPU beside it.
 - Expert speed depends on the page cache. On a cold or crowded cache, expert
   reads go to disk and generation drops toward 11 tok/s.
 - MTP heads (speculative decoding) are not used.
@@ -326,8 +339,12 @@ Limits:
 Diagnostics: `VULCAN_Q4_STATS=1` prints routing skew and the cache hit rate
 at exit. `VULCAN_Q4_DUMP=1` prints intermediates like `llama-eval-callback`.
 The hidden `vulcan exp-bench <model> [--hot N]` times the CPU experts alone.
-`vulcan logprobs <model> <prompt> --force ids` prints teacher-forced top-5
-log-probabilities for comparisons.
+`vulcan logprobs <model> <prompt> --force ids [--streams N]` prints
+teacher-forced top-5 log-probabilities for comparisons, decoding in N
+identical batched streams when asked. The hidden `batchtest` compares
+batched greedy decoding against each stream alone; with
+`VULCAN_BATCHTEST_SAME=1` every stream gets the same prompt and the rows
+must stay bit-identical, which checks the per-slot state exactly.
 
 ## Supported
 
@@ -442,7 +459,7 @@ Anything else is rejected at load time with the reason.
   Batching pays from 2 streams on dense models, including those whose FFN
   is split with the CPU; a mixture of experts (Granite) reads each token's
   own experts, so 2 streams cost two single-token steps and are run that
-  way, batched from 3. Its batched output can differ from a stream run
+  way, batched from 3. Qwen 4's dense part is shared, so it batches from 2. Its batched output can differ from a stream run
   alone: grouping tokens by expert changes the order of the sums (~2e-3), as
   in its prompt batches.
 - **Prefix cache.** When a request is about to drop 128 or more cached tokens,

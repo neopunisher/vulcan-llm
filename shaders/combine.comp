@@ -11,6 +11,10 @@ void main() {
     uint t = gl_WorkGroupID.y;
     if (row >= n_rows) return;
     float s = 0.0;
-    for (uint k = 0; k < K && k < k_n; k++) s += weight[t * K + k] * a[(t * K + k) * n_rows + row];
+    // a zero weight marks an unused slot, whose output was never written
+    for (uint k = 0; k < K && k < k_n; k++) {
+        float wt = weight[t * K + k];
+        if (wt != 0.0) s += wt * a[(t * K + k) * n_rows + row];
+    }
     o[t * n_rows + row] = s;
 }

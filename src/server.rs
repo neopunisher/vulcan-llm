@@ -771,8 +771,8 @@ fn generate(req: tiny_http::Request, shared: &Shared, path: &str, body: Body, ch
     }
     let (model, stream) = (body.model.clone(), body.stream.unwrap_or(true));
     let make = Box::new(move |e: &Engine| match build(e, &body, chat) {
-        Ok(r) if r.tokens.len() < e.model.n_ctx => Ok(r),
-        Ok(r) => Err(format!("prompt is {} tokens but the context holds {}", r.tokens.len(), e.model.n_ctx)),
+        Ok(r) if r.tokens.len() < e.model.seq_limit => Ok(r),
+        Ok(r) => Err(format!("prompt is {} tokens but the context holds {}", r.tokens.len(), e.model.seq_limit)),
         Err(e) => Err(format!("{e:#}")),
     });
     let (_turn, rx, name) = match shared.generation(model.as_deref(), kind, path, make) {
@@ -919,8 +919,8 @@ fn oai_request(engine: &Engine, b: &OaiBody) -> std::result::Result<Request, Str
         msgs.push(Message { role: role.into(), content });
     }
     let tokens = engine.tok.chat(&msgs).map_err(|e| format!("{e:#}"))?;
-    if tokens.len() >= engine.model.n_ctx {
-        return Err(format!("prompt is {} tokens but the context holds {}", tokens.len(), engine.model.n_ctx));
+    if tokens.len() >= engine.model.seq_limit {
+        return Err(format!("prompt is {} tokens but the context holds {}", tokens.len(), engine.model.seq_limit));
     }
     let d = Params::default();
     Ok(Request {

@@ -71,7 +71,7 @@ struct Ple {
     /// norm weights: key | query | conv, each [HC][E]
     w: Buffer,
     conv: Buffer,
-    /// the conv's input history, [HC*E][(K-1)*ngram]
+    /// the conv's input history per slot, [slot][HC*E][(K-1)*ngram]
     hist: Buffer,
     /// host-written embedding rows of the chunk, and their VRAM copy
     emb_in: Buffer,
@@ -122,6 +122,8 @@ impl Q4 {
 
 pub struct Q4 {
     hc: usize,
+    /// sequence slots (decode streams); per-slot state is the PLE conv history
+    n_slots: usize,
     n_experts: usize,
     used: usize,
     layers: Vec<Q4Layer>,
@@ -176,7 +178,7 @@ fn bytes(v: &[f32]) -> Vec<u8> {
 }
 
 impl Q4 {
-    pub fn load(ld: &mut Loader, g: &Gguf, hp: &Arch) -> Result<Q4> {
+    pub fn load(ld: &mut Loader, g: &Gguf, hp: &Arch, n_slots: usize) -> Result<Q4> {
         let e = hp.n_embd;
         let hc = hc_count(g)?;
         let lr = g.u("qwen4exp.hyper_connection.low_rank")? as usize;
@@ -188,7 +190,7 @@ impl Q4 {
             hc_norm: gpu.kernel("hc_norm", spv!("hc_norm"), 5, &[])?,
             hc_mix: gpu.kernel("hc_mix", spv!("hc_mix"), 4, &[])?,
             ple: gpu.kernel("ple", spv!("ple"), 5, &[])?,
-            ple_conv: gpu.kernel("ple_conv", spv!("ple_conv"), 4, &[g.u("qwen4exp.ple.conv_kernel").unwrap_or(4) as u32, g.u("qwen4exp.ple.ngram_size").unwrap_or(3) as u32])?,
+            ple_conv: gpu.kernel("ple_conv", spv!("ple_conv"), 5, &[g.u("qwen4exp.ple.conv_kernel").unwrap_or(4) as u32, g.u("qwen4exp.ple.ngram_size").unwrap_or(3) as u32])?,
         };
         let hcw = |ld: &mut Loader, down: &str, up: &str, n_inj: usize| -> Result<HcW> {
             Ok(HcW { down: ld.matrix(down, hc * e, lr + n_inj, None)?, up: ld.matrix(up, lr, hc * e, None)?, n_inj })
@@ -260,7 +262,7 @@ impl Q4 {
                     value: ld.matrix(&n("ple_value"), e, e, None)?,
                     w: ld.put(&bytes(&w))?,
                     conv: ld.put(&bytes(&floats_any(g, &n("ple_conv1d"), hc * e * kern)?))?,
-                    hist: ld.put(&vec![0u8; hist_len * 4])?,
+                    hist: ld.put(&vec![0u8; n_slots * hist_len * 4])?,
                     emb_in: gpu.alloc((nb * e * 4) as u64, Mem::Host)?,
                     emb: dev(ld, nb * e)?,
                     key_out: dev(ld, nb * hc * e)?,
@@ -271,6 +273,7 @@ impl Q4 {
         };
         Ok(Q4 {
             hc,
+            n_slots,
             n_experts,
             used,
             layers,
@@ -302,7 +305,7 @@ impl Q4 {
             return Ok(());
         }
         let experts: Vec<[TensorInfo; 3]> = self.layers.iter().map(|l| l.experts.clone()).collect();
-        self.cache = ExpertCache::new(ld, &experts, hp.n_embd, hp.n_ff, self.used, want)?.map(std::cell::RefCell::new);
+        self.cache = ExpertCache::new(ld, &experts, hp.n_embd, hp.n_ff, self.used, self.n_slots, want)?.map(std::cell::RefCell::new);
         Ok(())
     }
 
@@ -324,25 +327,40 @@ impl Q4 {
         }
     }
 
-    /// Bytes of zeros `reset` copies from.
+    /// Bytes of one slot's state: what `reset` copies from `zeros`.
     pub fn state_bytes(&self) -> usize {
-        self.ple.as_ref().map_or(0, |p| p.hist.size as usize)
+        self.ple.as_ref().map_or(0, |p| p.hist.size as usize / self.n_slots)
     }
 
-    pub fn reset(&self, r: &mut Rec, zeros: &Buffer) {
+    /// Where slot `s`'s state lives, for snapshots.
+    pub fn state_range(&self, s: usize) -> Option<(vk::Buffer, u64, u64)> {
+        let one = self.state_bytes() as u64;
+        self.ple.as_ref().map(|p| (p.hist.buf, s as u64 * one, one))
+    }
+
+    pub fn reset(&self, r: &mut Rec, zeros: &Buffer, s: usize) {
         if let Some(p) = &self.ple {
-            r.copy(zeros.all(), p.hist.all(), p.hist.size);
+            let one = self.state_bytes() as u64;
+            r.copy(zeros.all(), p.hist.at(s as u64 * one), one);
         }
     }
 
-    /// The table rows of each token's n-grams, written to `emb_in`: `prev` is
-    /// the context before `tokens`.
-    fn ple_rows(&self, g: &Gguf, prev: &[u32], tokens: &[u32]) -> Result<()> {
+    /// The table rows of each token's n-grams, written to `emb_in`: `tokens`
+    /// are `prevs.len()` sequences of `tps` tokens, `prevs` their contexts.
+    fn ple_rows(&self, g: &Gguf, prevs: &[&[u32]], tokens: &[u32], tps: usize) -> Result<()> {
+        for (j, prev) in prevs.iter().enumerate() {
+            self.ple_rows_seq(g, prev, &tokens[j * tps..(j + 1) * tps], j * tps)?;
+        }
+        Ok(())
+    }
+
+    /// `ple_rows` for one sequence, whose tokens start at row `at`.
+    fn ple_rows_seq(&self, g: &Gguf, prev: &[u32], tokens: &[u32], at: usize) -> Result<()> {
         let Some(p) = &self.ple else { return Ok(()) };
         let n_heads = (p.ngram - 1) * p.per_gram;
         let rb = p.table.n_bytes() / p.table.dims[1] as usize;
         let data = g.data(&p.table);
-        let out = unsafe { std::slice::from_raw_parts_mut(p.emb_in.ptr as *mut f32, tokens.len() * n_heads * p.head_dim) };
+        let out = unsafe { std::slice::from_raw_parts_mut((p.emb_in.ptr as *mut f32).add(at * n_heads * p.head_dim), tokens.len() * n_heads * p.head_dim) };
         let all: Vec<u32> = prev[prev.len().saturating_sub(p.ngram - 1)..].iter().chain(tokens).copied().collect();
         let base = all.len() - tokens.len();
         let mut row = vec![0f32; p.head_dim];
@@ -420,17 +438,21 @@ impl Model {
         self.hc_step(r, 1, &q.xn, &q.g, &self.s.hn, &q.g, n, e, 0, 0);
     }
 
-    pub(super) fn eval_chunk_q4(&mut self, tokens: &[u32], want_logits: bool) -> Result<()> {
+    /// `eval_core` for Qwen 4: `seqs.len()` sequences of `tps` tokens each.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn eval_q4(&mut self, tokens: &[u32], pos0: usize, gaps: &[[u32; 4]], seqs: &[u32], tps: usize, visible: usize, n_logits: usize) -> Result<()> {
         let n = tokens.len();
-        let pos0 = self.n_past();
-        ensure!(
-            pos0 + n <= DENSE_LIMIT,
-            "Qwen 4 contexts beyond {DENSE_LIMIT} tokens need sparse attention, which is not implemented yet"
-        );
+        for &sq in seqs {
+            ensure!(
+                self.slot_history(sq as usize).len() + tps <= DENSE_LIMIT,
+                "Qwen 4 contexts beyond {DENSE_LIMIT} tokens need sparse attention, which is not implemented yet"
+            );
+        }
         let t_in = std::time::Instant::now();
-        self.write_inputs(tokens, pos0, &[], &[0])?;
+        self.write_inputs(tokens, pos0, gaps, seqs)?;
         let q = self.q4.as_ref().unwrap();
-        q.ple_rows(&self.gguf, &self.history, tokens)?;
+        let prevs: Vec<&[u32]> = seqs.iter().map(|&sq| self.slot_history(sq as usize)).collect();
+        q.ple_rows(&self.gguf, &prevs, tokens, tps)?;
         if let Some(c) = &q.cache {
             c.borrow_mut().collect();
         }
@@ -472,14 +494,14 @@ impl Model {
                     r.dispatch(&q.k.ple, &[q.res.all(), p.key_out.all(), p.val_out.all(), p.w.all(), p.cn.all()], &[(e / 4) as u32, q.hc as u32, hp.norm_eps.to_bits()], [q.hc as u32, n as u32, 1]);
                     r.barrier();
                     let ch = q.hc * e;
-                    r.dispatch(&q.k.ple_conv, &[q.res.all(), p.cn.all(), p.conv.all(), p.hist.all()], &[ch as u32, n as u32], [ch.div_ceil(64) as u32, 1, 1]);
+                    r.dispatch(&q.k.ple_conv, &[q.res.all(), p.cn.all(), p.conv.all(), p.hist.all(), s.seqs.all()], &[ch as u32, tps as u32], [ch.div_ceil(64) as u32, seqs.len() as u32, 1]);
                     r.barrier();
                     self.hc_norm(&mut r, 0, &s.tmp, &q.inj_f, &l.attn_norm.w, n, false);
                 }
                 None => self.hc_norm(&mut r, mode, &s.tmp, &q.inj_f, &l.attn_norm.w, n, false),
             }
             self.hc_mix(&mut r, &ql.attn, &q.inj_a, n);
-            let wo = self.record_mixer(&mut r, l, il, n, pos0, pos0 + n, 1, n);
+            let wo = self.record_mixer(&mut r, l, il, n, pos0, visible, seqs.len() as u32, tps);
             self.matmuls(&mut r, &[(wo, s.ao.all(), &s.tmp)], n);
             self.hc_norm(&mut r, 1, &s.tmp, &q.inj_a, &l.ffn_norm.w, n, false);
             self.hc_mix(&mut r, &ql.ffn, &q.inj_f, n);
@@ -495,9 +517,10 @@ impl Model {
             }
 
             // The shared expert on the GPU while the CPU computes the routed
-            // ones; for one token, also the routed experts held in the cache.
-            // Recorded once routing is known, so only the cache hits run.
-            let cached = n == 1 && q.cache.is_some();
+            // ones; when decoding (one token per stream), also the routed
+            // experts held in the cache. Recorded once routing is known, so
+            // only the cache hits run.
+            let cached = tps == 1 && q.cache.is_some();
             let profiled = self.profile.is_some();
             end_segment(r, self.fence, &mut self.timing, &mut self.profile)?;
             let t_cpu = std::time::Instant::now();
@@ -507,6 +530,7 @@ impl Model {
                 xs.clear();
                 xs.extend(hx.chunks_exact(e).map(|c| c.to_vec()));
                 let mut sel: Vec<Vec<(usize, f32)>> = logits.chunks_exact(ne + 1).map(|lg| moe_cpu::route(&lg[..ne], used)).collect();
+                // the most hits of any token: the cached experts' dispatch width
                 let mut hits = 0;
                 if let Some(c) = &q.cache {
                     let mut c = c.borrow_mut();
@@ -514,9 +538,11 @@ impl Model {
                         c.note(il, t);
                     }
                     if cached {
-                        let cpu = c.split(il, &sel[0]);
-                        hits = used - cpu.len();
-                        sel[0] = cpu;
+                        for (t, st) in sel.iter_mut().enumerate() {
+                            let cpu = c.split(il, t, st);
+                            hits = hits.max(used - cpu.len());
+                            *st = cpu;
+                        }
                     }
                 }
                 let mut rp = begin_segment(&self.gpu, self.cb_par, if profiled { prof_qp } else { None }, if profiled { None } else { self.timing.span_par })?;
@@ -529,7 +555,7 @@ impl Model {
                     rp.barrier();
                     let c = q.cache.as_ref().unwrap();
                     if hits > 0 {
-                        self.cached_experts(&mut rp, il, hits);
+                        self.cached_experts(&mut rp, il, hits, n);
                     }
                     // q.moe = cached experts + sigmoid(gate) * shared
                     let c = c.borrow();
@@ -604,15 +630,14 @@ impl Model {
         // the last FFN output joins the streams; the head's mixer replaces the output norm
         self.hc_norm(&mut r, 1, &s.tmp, &q.inj_f, &self.out_norm.w, n, false);
         self.hc_mix(&mut r, &q.head, &q.inj_f, n);
-        if want_logits {
-            let last = s.hn.at(((n - 1) * e * 4) as u64);
-            self.matmuls(&mut r, &[(&self.output, last, &s.logits)], 1);
-            r.copy(s.logits.all(), s.readback.all(), (hp.n_vocab * 4) as u64);
+        if n_logits > 0 {
+            let last = s.hn.at(((n - n_logits) * e * 4) as u64);
+            self.matmuls(&mut r, &[(&self.output, last, &s.logits)], n_logits);
+            r.copy(s.logits.all(), s.readback.all(), (n_logits * hp.n_vocab * 4) as u64);
         }
         end_segment(r, self.fence, &mut self.timing, &mut self.profile)?;
         self.timing.submits += 1;
         self.timing.record += t_rec.elapsed() - (self.timing.wait - wait0) - (self.timing.cpu_ffn - cpu0);
-        self.history.extend_from_slice(tokens);
         if let Some(c) = &q.cache {
             let t = std::time::Instant::now();
             let mut c = c.borrow_mut();
@@ -624,9 +649,10 @@ impl Model {
         Ok(())
     }
 
-    /// The cached experts a token chose (ids and weights in the cache's host
-    /// buffers) on `s.hn`, their weighted sum into the cache's `sum`.
-    fn cached_experts(&self, r: &mut Rec, il: usize, hits: usize) {
+    /// The cached experts each of `n` tokens chose (ids and weights in the
+    /// cache's host buffers, at most `hits` per token) on `s.hn`, their
+    /// weighted sums into the cache's `sum`.
+    fn cached_experts(&self, r: &mut Rec, il: usize, hits: usize, n: usize) {
         let q = self.q4.as_ref().unwrap();
         let c = q.cache.as_ref().unwrap().borrow();
         let cl = &c.layers[il];
@@ -634,16 +660,17 @@ impl Model {
         let kern = |m: usize| &c.moe[(cl.fmt[m] == Fmt::Q6K) as usize];
         let mm = |r: &mut Rec, m: usize, x: &Buffer, y: &Buffer, rows: usize, cols: usize, x_tok: usize, x_slot: usize| {
             let pc = [(cols / repack::BLOCK) as u32, (cl.bytes[m] / 16) as u32, x_tok as u32, x_slot as u32, rows as u32];
-            r.dispatch(kern(m), &[cl.bufs[m].all(), x.all(), y.all(), c.ids.all()], &pc, [rows.div_ceil(repack::TILE) as u32, hits as u32, 1]);
+            r.dispatch(kern(m), &[cl.bufs[m].all(), x.all(), y.all(), c.ids.all()], &pc, [rows.div_ceil(repack::TILE) as u32, hits as u32, n as u32]);
         };
         mm(r, 0, &self.s.hn, &c.gx, ff, e, e / 4, 0);
         mm(r, 1, &self.s.hn, &c.ux, ff, e, e / 4, 0);
         r.barrier();
-        self.elt(r, 1, &c.gx, &c.ux, &c.mx, hits * ff, (0, 0.0));
+        // over every token's `used` rows; unused ones hold stale values that no weight reads
+        self.elt(r, 1, &c.gx, &c.ux, &c.mx, n * used * ff, (0, 0.0));
         r.barrier();
         mm(r, 2, &c.mx, &c.ox, e, ff, used * ff / 4, ff / 4);
         r.barrier();
-        r.dispatch(&c.combine, &[c.ox.all(), c.w.all(), c.sum.all()], &[e as u32, hits as u32], [e.div_ceil(64) as u32, 1, 1]);
+        r.dispatch(&c.combine, &[c.ox.all(), c.w.all(), c.sum.all()], &[e as u32, hits as u32], [e.div_ceil(64) as u32, n as u32, 1]);
         r.barrier();
     }
 }

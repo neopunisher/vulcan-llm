@@ -3,7 +3,8 @@
 // channels, dilated by the n-gram size, then SiLU, added to the residual:
 //   res[t][c] += silu( sum_k w[c][k] * cn[t - (K-1-k)*DIL][c] )
 // One thread per channel walks the chunk's tokens; the last (K-1)*DIL inputs
-// of every channel persist in `hist` (oldest first).
+// of every channel persist in `hist` (oldest first). Workgroup row y is one
+// sequence: tokens y*tps .. y*tps+tps-1, with the history of slot seqs[y].
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint K = 4;
 layout(constant_id = 1) const uint DIL = 3;
@@ -11,16 +12,19 @@ const uint H = (K - 1u) * DIL;
 layout(set = 0, binding = 0) buffer R { float res[]; };
 layout(set = 0, binding = 1) readonly buffer C { float cn[]; };
 layout(set = 0, binding = 2) readonly buffer W { float w[]; };     // [c][K]
-layout(set = 0, binding = 3) buffer S { float hist[]; };          // [c][H]
-layout(push_constant) uniform P { uint ch; uint n_tok; };
+layout(set = 0, binding = 3) buffer S { float hist[]; };          // [slot][c][H]
+layout(set = 0, binding = 4) readonly buffer Q { uint seqs[]; };
+layout(push_constant) uniform P { uint ch; uint tps; };
 void main() {
     uint c = gl_GlobalInvocationID.x;
     if (c >= ch) return;
+    uint t0 = gl_WorkGroupID.y * tps;
+    uint hb = seqs[gl_WorkGroupID.y] * ch * H + c * H;
     float h[H];
-    for (uint j = 0; j < H; j++) h[j] = hist[c * H + j];
+    for (uint j = 0; j < H; j++) h[j] = hist[hb + j];
     float wt[K];
     for (uint j = 0; j < K; j++) wt[j] = w[c * K + j];
-    for (uint t = 0; t < n_tok; t++) {
+    for (uint t = t0; t < t0 + tps; t++) {
         float x = cn[t * ch + c];
         float acc = wt[K - 1u] * x;
         // h[H - m] is the input m tokens back
@@ -29,5 +33,5 @@ void main() {
         for (uint j = 0; j + 1u < H; j++) h[j] = h[j + 1u];
         h[H - 1u] = x;
     }
-    for (uint j = 0; j < H; j++) hist[c * H + j] = h[j];
+    for (uint j = 0; j < H; j++) hist[hb + j] = h[j];
 }

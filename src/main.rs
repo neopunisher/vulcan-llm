@@ -158,6 +158,10 @@ enum Cmd {
         /// comma-separated token ids to feed after the prompt
         #[arg(long, default_value = "")]
         force: String,
+        /// decode the forced tokens in N identical streams as one batch
+        /// (eval_step), reporting the first: checks the batched decode path
+        #[arg(long, default_value_t = 1)]
+        streams: usize,
     },
     /// Greedy decode of several prompts as one batch (eval_step), against each
     /// prompt decoded alone; prints agreement and step speed
@@ -281,7 +285,12 @@ fn load(a: &ModelArgs, n_slots: usize) -> Result<Engine> {
         model.gpu.cu_count,
         model.hp.n_layer,
         model.n_ctx,
-        if model.n_slots > 1 { format!(" (up to {} streams)", model.n_slots) } else { String::new() },
+        match (model.n_slots > 1, model.seq_limit < model.n_ctx) {
+            (true, true) => format!(" (up to {} streams of {} tokens)", model.n_slots, model.seq_limit),
+            (true, false) => format!(" (up to {} streams)", model.n_slots),
+            (false, true) => format!(" ({} per sequence)", model.seq_limit),
+            (false, false) => String::new(),
+        },
         model.vram_bytes >> 20,
         model.host_bytes >> 20,
         if model.cpu_layers > 0 {
@@ -365,7 +374,7 @@ fn run(mut e: Engine, prompt: Option<String>, raw: bool, n: Option<usize>, param
 }
 
 fn bench(mut e: Engine, n_prompt: usize, n_gen: usize, profile: bool) -> Result<()> {
-    ensure!(n_prompt >= 1 && n_gen >= 1 && n_prompt + n_gen <= e.model.n_ctx, "prompt + n must fit in --ctx");
+    ensure!(n_prompt >= 1 && n_gen >= 1 && n_prompt + n_gen <= e.model.seq_limit, "prompt + n must fit in --ctx");
     let vocab = e.model.hp.n_vocab as u32;
     let prompt: Vec<u32> = (0..n_prompt as u32).map(|i| (1000 + i * 7919) % vocab.min(100_000)).collect();
     e.model.eval(&prompt[..n_prompt.min(model::N_BATCH)])?; // warm-up: clocks and first-use costs
@@ -470,7 +479,10 @@ fn batchtest(mut e: Engine, streams: &[usize], n_gen: usize) -> Result<()> {
     let m = &mut e.model;
     let vocab = m.hp.n_vocab as u32;
     let most = streams.iter().copied().max().unwrap_or(1);
-    let prompts: Vec<Vec<u32>> = (0..most).map(|i| (0..(60 + 41 * i) as u32).map(|j| (500 + j * 7919 + i as u32 * 104729) % vocab.min(100_000)).collect()).collect();
+    // VULCAN_BATCHTEST_SAME: every stream gets the first prompt, so every row
+    // of a step must match bit for bit (a check of the per-slot state)
+    let same = std::env::var_os("VULCAN_BATCHTEST_SAME").is_some();
+    let prompts: Vec<Vec<u32>> = (0..most).map(|i| if same { 0 } else { i }).map(|i| (0..(60 + 41 * i) as u32).map(|j| (500 + j * 7919 + i as u32 * 104729) % vocab.min(100_000)).collect()).collect();
     let argmax = |l: &[f32]| l.iter().enumerate().fold((0, f32::MIN), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0 as u32;
     // the gap between the best and second-best logit, where greedy outputs part
     let margin = |l: &[f32]| {
@@ -484,13 +496,17 @@ fn batchtest(mut e: Engine, streams: &[usize], n_gen: usize) -> Result<()> {
         let mut l = m.eval(p)?;
         let mut out = Vec::new();
         let mut margins = Vec::new();
-        for _ in 0..n_gen {
+        let mut first = Vec::new();
+        for k in 0..n_gen {
             let t = argmax(&l);
             out.push(t);
             margins.push(margin(&l));
             l = m.eval(&[t])?;
+            if k == 0 {
+                first = l.clone();
+            }
         }
-        alone.push((out, margins));
+        alone.push((out, margins, first));
     }
     for &ns in streams {
         let mut next = Vec::new();
@@ -504,15 +520,41 @@ fn batchtest(mut e: Engine, streams: &[usize], n_gen: usize) -> Result<()> {
             next.push(argmax(&l));
         }
         let mut outs: Vec<Vec<u32>> = vec![Vec::new(); ns];
+        // the first step's largest logit difference from alone, per stream;
+        // the first step where rows of identical streams disagree
+        let mut first_diff = vec![0f32; ns];
+        // and the change in log-probability of alone's top token, in nats
+        let mut first_lp = vec![0f32; ns];
+        let mut rows_part = None;
         m.enable_timing()?;
         let t0 = Instant::now();
-        for _ in 0..n_gen {
+        for step in 0..n_gen {
             let items: Vec<(usize, u32)> = next.iter().copied().enumerate().collect();
             for (s, &t) in next.iter().enumerate() {
                 outs[s].push(t);
             }
             m.eval_step(&items)?;
-            let (raw, _) = m.step_logits(ns);
+            let (raw, scale) = m.step_logits(ns);
+            let v = vocab as usize;
+            if step == 0 {
+                for (s, d) in first_diff.iter_mut().enumerate() {
+                    *d = raw[s * v..(s + 1) * v].iter().zip(&alone[s].2).map(|(a, b)| (a * scale - b).abs()).fold(0.0, f32::max);
+                }
+                let lse = |l: &mut dyn Iterator<Item = f32>| -> (f32, Vec<f32>) {
+                    let v: Vec<f32> = l.collect();
+                    let mx = v.iter().cloned().fold(f32::MIN, f32::max);
+                    (mx + v.iter().map(|x| (x - mx).exp()).sum::<f32>().ln(), v)
+                };
+                for (s, d) in first_lp.iter_mut().enumerate() {
+                    let (la, a) = lse(&mut alone[s].2.iter().copied());
+                    let (lb, b) = lse(&mut raw[s * v..(s + 1) * v].iter().map(|x| x * scale));
+                    let top = argmax(&a) as usize;
+                    *d = ((a[top] - la) - (b[top] - lb)).abs();
+                }
+            }
+            if same && rows_part.is_none() && (1..ns).any(|s| raw[s * v..(s + 1) * v] != raw[..v]) {
+                rows_part = Some(step);
+            }
             for (s, t) in next.iter_mut().enumerate() {
                 *t = argmax(&raw[s * vocab as usize..(s + 1) * vocab as usize]);
             }
@@ -520,7 +562,7 @@ fn batchtest(mut e: Engine, streams: &[usize], n_gen: usize) -> Result<()> {
         let dt = t0.elapsed().as_secs_f64();
         let mut report = Vec::new();
         for s in 0..ns {
-            let (want, margins) = &alone[s];
+            let (want, margins, _) = &alone[s];
             match outs[s].iter().zip(want).position(|(a, b)| a != b) {
                 None => report.push("same".to_string()),
                 Some(k) => report.push(format!("differs at {k} (margin alone {:.4})", margins[k])),
@@ -537,6 +579,13 @@ fn batchtest(mut e: Engine, streams: &[usize], n_gen: usize) -> Result<()> {
             (ns * n_gen) as f64 / dt,
             report.join(", ")
         );
+        let fd: Vec<String> = first_diff.iter().map(|d| format!("{d:.3}")).collect();
+        println!("  first step max |Δlogit| vs alone: {}", fd.join(" "));
+        let fl: Vec<String> = first_lp.iter().map(|d| format!("{d:.3}")).collect();
+        println!("  first step |Δ logprob| of alone's top token: {}", fl.join(" "));
+        if same {
+            println!("  identical streams: {}", rows_part.map_or("rows equal at every step".to_string(), |k| format!("rows part at step {k}")));
+        }
     }
     Ok(())
 }
@@ -589,10 +638,19 @@ fn main() -> Result<()> {
         Cmd::Qwen35 { args } => qwen35::cli(&args),
         Cmd::Requant { input, output } => requant::requant(&input, &output),
         Cmd::KvCmp { m, file, n } => kv_cmp(m, &file, n),
-        Cmd::Logprobs { m, prompt, force } => {
-            let mut eng = load(&m, 1)?;
+        Cmd::Logprobs { m, prompt, force, streams } => {
+            let mut eng = load(&m, streams)?;
             let forced: Vec<u32> = force.split(',').filter(|t| !t.is_empty()).map(|t| t.trim().parse()).collect::<std::result::Result<_, _>>()?;
-            let mut logits = eng.model.eval(&eng.tok.prompt(&prompt)?)?;
+            let toks = eng.tok.prompt(&prompt)?;
+            let mut logits = eng.model.eval(&toks)?;
+            if streams > 1 {
+                let share = eng.model.n_ctx / streams / 64 * 64;
+                ensure!(toks.len() + forced.len() <= share.min(eng.model.seq_limit), "-c {} is too small for {streams} streams", eng.model.n_ctx);
+                for s in 1..streams {
+                    eng.model.place_slot(s, s * share, (s + 1) * share)?;
+                    eng.model.eval_slot(s, &toks)?;
+                }
+            }
             for step in 0..=forced.len() {
                 let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
                 let lse = max + logits.iter().map(|&l| ((l - max) as f64).exp()).sum::<f64>().ln() as f32;
@@ -603,7 +661,14 @@ fn main() -> Result<()> {
                 let top: Vec<String> = idx.iter().map(|&i| format!("[{i},{:.5}]", logits[i] - lse)).collect();
                 println!("{{\"step\":{step},\"top\":[{}],\"lse\":{lse}}}", top.join(","));
                 if step < forced.len() {
-                    logits = eng.model.eval(&[forced[step]])?;
+                    logits = if streams > 1 {
+                        let items: Vec<(usize, u32)> = (0..streams).map(|s| (s, forced[step])).collect();
+                        eng.model.eval_step(&items)?;
+                        let (raw, scale) = eng.model.step_logits(1);
+                        raw.iter().map(|&l| l * scale).collect()
+                    } else {
+                        eng.model.eval(&[forced[step]])?
+                    };
                 }
             }
             Ok(())

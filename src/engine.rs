@@ -149,7 +149,7 @@ impl Active {
 /// when it sets no limit.
 fn need(m: &Model, req: &Request) -> usize {
     let p = req.tokens.len();
-    req.max_tokens.map_or(m.n_ctx, |n| (p + n.saturating_sub(1)).max(p).min(m.n_ctx))
+    req.max_tokens.map_or(m.seq_limit, |n| (p + n.saturating_sub(1)).max(p).min(m.seq_limit))
 }
 
 /// Whether positions `base..base + n` are free beside the `busy` (slot,
@@ -176,10 +176,10 @@ impl Engine {
         let prompt = &req.tokens;
         ensure!(!prompt.is_empty(), "empty prompt");
         ensure!(
-            prompt.len() < self.model.n_ctx,
+            prompt.len() < self.model.seq_limit,
             "prompt is {} tokens but the context holds {} (raise --ctx)",
             prompt.len(),
-            self.model.n_ctx
+            self.model.seq_limit
         );
         // Reuse the longest cached prefix; at least one token must be evaluated.
         let cached = self.model.reuse(prompt, prompt.len() - 1)?;
@@ -190,7 +190,7 @@ impl Engine {
             let scale = self.model.logit_mul();
             let mut next = st.sampler.sample(&logits, 1.0, &st.seen);
             // later tokens are sampled straight from the readback
-            while st.accept(&self.tok, next, emit) && self.model.n_past() < self.model.n_ctx {
+            while st.accept(&self.tok, next, emit) && self.model.n_past() < self.model.seq_limit {
                 next = st.sampler.sample(self.model.eval_raw(&[next])?, scale, &st.seen);
             }
         }
@@ -312,10 +312,10 @@ impl Engine {
     }
 
     /// Whether `n` streams decode faster as one batch than one by one. A
-    /// mixture of experts gains nothing at 2 (each token reads its own
-    /// experts).
+    /// mixture of experts on the GPU gains nothing at 2 (each token reads its
+    /// own experts); Qwen 4's dense GPU part is shared, so it gains at 2.
     fn batch_pays(&self, n: usize) -> bool {
-        !matches!(self.model.hp.ffn, Ffn::Experts { .. }) || n >= 3
+        !matches!(self.model.hp.ffn, Ffn::Experts { .. }) || n >= 3 || self.model.hp.family == crate::arch::Family::Qwen4
     }
 
     /// Evaluate every stream's next token and sample the one after it.
