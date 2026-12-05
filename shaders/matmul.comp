@@ -6,13 +6,16 @@
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint FMT = 0;
 layout(constant_id = 1) const uint NT = 1; // vectors per dispatch
+// 32-column groups in each row's partial last block (Q4_0/Q8_0 rows not a
+// multiple of 256 wide); 0 compiles the tail path out.
+layout(constant_id = 2) const uint TAIL = 0;
 
 layout(set = 0, binding = 0) readonly restrict buffer W { uvec4 w[]; };
 layout(set = 0, binding = 1) readonly restrict buffer X { vec4 x[]; };
 layout(set = 0, binding = 2) writeonly restrict buffer Y { float y[]; };
 
 layout(push_constant) uniform P {
-    uint n_blocks;  // 256-column blocks per row
+    uint n_blocks;  // full 256-column blocks per row
     uint bps;       // blocks per slice
     uint x_stride;  // vec4 per input vector
     uint y_stride;  // rows (floats per output vector)
@@ -43,6 +46,13 @@ void main() {
     for (uint b = b0; b < b1; b++) {
         uint base = (tile * n_blocks + b) * rec * 64u + lane;
         BLOCK_DOT(base, b)
+    }
+    // The partial block is block n_blocks, so it belongs to slice n_blocks / bps.
+    // Its records follow all the full ones, one per tile (repack.rs); reading
+    // only its TAIL groups keeps every activation read inside the vector.
+    if (TAIL != 0u && slice == n_blocks / bps) {
+        uint base = (((y_stride + 63u) / 64u * n_blocks + tile) * rec) * 64u + lane;
+        BLOCK_DOT_N(base, n_blocks, TAIL)
     }
     uint row = tile * 64u + lane;
     if (row >= y_stride) return; // last tile of a matrix that is not a multiple of 64

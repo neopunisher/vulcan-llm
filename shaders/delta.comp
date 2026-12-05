@@ -10,7 +10,8 @@
 // q and k are L2-normalised per head (q also scaled by DK^-0.5). Key heads are
 // shared by nv/nk value heads: consecutive ones (Qwen3.5 files), or every nk-th
 // (TILED = 1: value head h reads key head h % nk, as ggml's gated_delta_net does
-// for Qwen 4 files).
+// for Qwen 4 files). Workgroup z is one sequence: tokens z*tps .. z*tps+tps-1,
+// with the state of sequence slot seqs[z].
 layout(local_size_x = 128, local_size_y_id = 2) in;
 layout(constant_id = 0) const uint GATE = 0;
 layout(constant_id = 1) const uint TILED = 0;
@@ -25,9 +26,10 @@ layout(set = 0, binding = 3) readonly buffer Z { float z[]; };      // [tok][nv*
 layout(set = 0, binding = 4) readonly buffer A { float a[]; };      // [nv]   -exp(A_log)
 layout(set = 0, binding = 5) readonly buffer DT { float dt_bias[]; };
 layout(set = 0, binding = 6) readonly buffer NW { float norm_w[]; }; // [DV]
-layout(set = 0, binding = 7) buffer S { float state[]; };           // [nv][DK][DV]
+layout(set = 0, binding = 7) buffer S { float state[]; };           // [slot][nv][DK][DV]
 layout(set = 0, binding = 8) writeonly buffer O { float o[]; };     // [tok][nv*DV]
-layout(push_constant) uniform P { uint n_tok; uint nk; uint nv; float eps; };
+layout(set = 0, binding = 9) readonly buffer Q { uint seqs[]; };
+layout(push_constant) uniform P { uint tps; uint nk; uint nv; float eps; };
 shared float qs[DK];
 shared float ks[DK];
 shared float part[R][DV];
@@ -46,9 +48,11 @@ void main() {
     uint value_dim = nv * DV;
     uint conv_dim = 2u * key_dim + value_dim;
     uint i0 = y * DR;
+    uint t0 = gl_WorkGroupID.z * tps;
+    uint sb = seqs[gl_WorkGroupID.z] * nv * DK * DV;
     float s[DR];
-    for (uint i = 0; i < DR; i++) s[i] = state[(hv * DK + i0 + i) * DV + j];
-    for (uint t = 0; t < n_tok; t++) {
+    for (uint i = 0; i < DR; i++) s[i] = state[sb + (hv * DK + i0 + i) * DV + j];
+    for (uint t = t0; t < t0 + tps; t++) {
         uint base = t * conv_dim;
         float qv = 0.0, kv_ = 0.0;
         if (y == 0u) {
@@ -107,5 +111,5 @@ void main() {
         }
         barrier();
     }
-    for (uint i = 0; i < DR; i++) state[(hv * DK + i0 + i) * DV + j] = s[i];
+    for (uint i = 0; i < DR; i++) state[sb + (hv * DK + i0 + i) * DV + j] = s[i];
 }

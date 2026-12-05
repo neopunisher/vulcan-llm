@@ -23,12 +23,13 @@ A model argument is a GGUF path or part of a file name in `$VULCAN_MODELS`
 | Command | Does |
 |---------|------|
 | `run <model> [prompt]` | one answer, or a chat when no prompt is given (`--raw`, `--temp`, `-n`, `--seed`) |
-| `serve <model>` | HTTP API (default `127.0.0.1:11434`, `--addr`): Ollama-style `/api/generate`, `/api/chat`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, and OpenAI-style `/v1/chat/completions` (streamed or not), `/v1/models`, `/health` as llama-server serves them. `<model>` loads at start under `--alias`; every other GGUF in its folder (or `$VULCAN_MODELS`) is listed by lower-case file name and swapped in when a request names it, one resident at a time |
+| `serve <model>` | HTTP API (default `127.0.0.1:11434`, `--addr`): Ollama-style `/api/generate`, `/api/chat`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, and OpenAI-style `/v1/chat/completions` (streamed or not), `/v1/models`, `/health` as llama-server serves them. `<model>` loads at start under `--alias`; every other GGUF in its folder (or `$VULCAN_MODELS`) is listed by lower-case file name and swapped in when a request names it, one resident at a time. Generations run side by side, decoded as one batch (`--parallel`, see Design) |
 | `bench <model>` | prompt and generation speed (`--profile` for GPU time per kernel) |
-| `matbench <model>` | single-token matmul bandwidth per matrix and slice count (`--batch`: the 32-token prompt kernel, in GFLOPS) |
+| `matbench <model>` | single-token matmul bandwidth per matrix and slice count (`--batch`: the prompt kernel at `--nt` tokens, default 32, in GFLOPS and GB/s; at 2 to 8 tokens also the few-token kernel at every waves-per-workgroup count, `*` marking the chosen plan) |
 | `selftest <model>` | GPU matrix kernels against a CPU reference decoder |
 | `tokenize <model> <text>` | token ids |
 | `kv-cmp <model> <file>` | next-token agreement, KL and perplexity of the 8-bit KV cache against f16, teacher-forced over a text file (`-n` tokens) |
+| `golden <model> --write/--check <file>` | numeric regression check of the forward pass (see Golden logits) |
 
 `-c` sets the context length (default 2048). `--vram-limit` caps VRAM use.
 `--prefix-cache` sets the system RAM (MiB, default 512, 0 = off) for saved
@@ -43,13 +44,17 @@ that share (AVX2, all cores, `src/cpu.rs`) while the GPU computes the rest of
 the same layer; the two partial sums are added on the GPU. DDR4 gives the CPU
 ~30 GB/s where the GPU gets ~10 GB/s over PCIe, and splitting every layer
 hides the GPU's FFN time under the CPU's instead of running them back to back.
-Prompt batches run both shares on the GPU, reading the same copy.
+Prompt batches run both shares on the GPU, reading the same copy; a decode
+step of several streams (up to 8) keeps the CPU's share on the CPU, which
+reads each weight once for all of them (`cpu::matmat`).
 `--gpu-only` turns this off. Weights also use the 256 MiB host-visible window
 of VRAM, a separate heap that RADV reports beside the main one.
 
 ## Status (`/.well-known/llm-upstream-status`)
 
-Requests that need the model queue first come, first served. `GET
+Requests that need the model queue first come, first served. Generations on
+the resident model run together, up to `--parallel`; a decision request or a
+model swap waits for them and runs alone. `GET
 /.well-known/llm-upstream-status` reports, without waiting on a running
 generation, the running and waiting requests (id, kind, endpoint, model,
 state), the resident model, the one loading, the models on disk, and the
@@ -148,9 +153,64 @@ each reads its own weights, so combined throughput is only 7% above a single
 copy. Benchmarks that need the whole card stop both services inside the GPU
 lock and start `llama-server` first, then the testbed, when done.
 
-Qwen2.5 0.5B does not load: its 896-wide matrices are not a multiple of the
-256-column blocks the kernels use. Llama 3.2 1B (117 tok/s generation, 965
-prompt) was faster than Qwen2.5 1.5B (96 / 706) in either quant.
+Llama 3.2 1B (117 tok/s generation, 965 prompt) was faster than Qwen2.5 1.5B
+(96 / 706) in either quant. Qwen2.5 0.5B did not load when the testbed was
+chosen (its 896-wide rows are not whole 256-column blocks); it does now, see
+Speed.
+
+## Golden logits
+
+A numeric regression check of the whole forward pass. Run it before merging
+a branch that touches a kernel or `src/model.rs`, and after merging two:
+
+```bash
+cargo build --release
+scripts/golden.sh            # one PASS/FAIL line per model, non-zero exit on any failure
+```
+
+It needs the card to itself (stop `llama-server` and the testbed, inside the
+GPU lock). For every `tests/golden/<model>.json` it teacher-forces the first
+256 tokens of `tests/golden/passage.txt`: 140 as one batched prefill (the
+batch kernels), 116 one token at a time (single-token matmuls, the fused QKV
+store, flash-decode splits). A model fails when any of the golden's top-8
+logits at any position moves by more than the tolerance, or the top-1 token
+changes where the golden's top-2 margin is at least the tolerance.
+
+```bash
+vulcan golden <model> --check tests/golden/<model>.json   # one model
+vulcan golden <model> --write tests/golden/<model>.json   # new golden (also --tol, --prefill, -n)
+scripts/golden.sh --write [model...]                      # rewrite all, or add models by GGUF name
+```
+
+Goldens cover Llama 3.2 1B and 3B, Llama 3.1 8B (the CPU share of the FFN),
+Qwen2.5 3B, Qwen3 4B, Phi-3 mini (Q4_0), Gemma 3 4B, Nemotron Mini 4B and
+Granite 3.1 3B (MoE). The tolerance is 0.03 on every model, from measurements
+on this card:
+
+| | max \|Δlogit\| |
+|---|---|
+| repeat run | 0 (bit for bit, all nine, Granite too) |
+| `VULCAN_NO_FUSE_STORE=1` (same math, other order) | 0, Qwen2.5 7.5e-3 |
+| `--check --prefill 1`: decode kernels where the golden has batch ones | 2.3e-3 to 1.9e-2 (Qwen3); Granite 0.35 |
+| bug: norm eps ×10 | 0.50 to 1.9, FAIL (4 of 6 tried); Gemma 3, Qwen2.5 (eps 1e-6) 1.1e-2, pass |
+| bug: a flash-decode split drops one key | 0.12 to 9.3, FAIL (6 of 6 tried) |
+| bug: first RoPE pair rotated by the second's angle | 0.72 to 11, FAIL (9 of 9) |
+| bug: last RoPE pair rotated by the one before's angle | 2.5e-3 to 1.1e-2, pass (Granite fails) |
+
+The last row is a bug that 256 positions barely exercise: the check sees
+only what this sequence does. Granite is the twitchy one: its runs repeat
+exactly, but a change of summation order can flip a near-tied choice of
+experts and move logits by up to 0.35 (it does with the decode kernels in
+place of the batch ones). A Granite-only failure with every dense model
+passing is likely that; look at it, then rewrite its golden if the change is
+intended. `--tol` on `--check` (`GOLDEN_ARGS="--tol 0.5"` for the script)
+overrides the file's tolerance.
+
+Regenerate goldens only on purpose (an intended numeric change, a new model),
+from a commit that passes, and commit them with it; `source` in each file
+records the commit. A full check evaluates for ~35 s in all; loading the nine
+models (13 GB from the USB disk) makes it 4 to 5.5 minutes (230 and 330 s measured), ~30 s for the
+six small ones from the page cache.
 
 ## Speed
 
@@ -163,16 +223,32 @@ vulcan: `vulcan bench <model> -p 512 -n 128`. llama.cpp: its Vulkan backend
 | | prompt | generation |
 |---|---:|---:|
 | llama.cpp (Vulkan) | 278 tok/s | 41.3 tok/s |
-| vulcan | 367 tok/s | 52.5 tok/s |
-| | **+32%** | **+27%** |
+| vulcan | 376 tok/s | 58.5 tok/s |
+| | **+35%** | **+42%** |
 
 Two vulcan runs agreed within 0.5%, three llama.cpp runs within 1.5%. The
 llama.cpp build is old, so a current one may close part of the gap. Generation
 is memory-bound: vulcan's matmul reaches about 165 GB/s of the card's 182.
 
+Qwen2.5 0.5B Instruct, measured the same way (vulcan: mean of 3 runs;
+llama.cpp: 3 runs after a warm-up):
+
+| | Q4_K_M prompt | Q4_K_M generation | Q4_0 prompt | Q4_0 generation |
+|---|---:|---:|---:|---:|
+| llama.cpp (Vulkan) | 2090 tok/s | 113 tok/s | 2298 tok/s | 136 tok/s |
+| vulcan | 1531 tok/s | 164 tok/s | 1557 tok/s | 181 tok/s |
+| | −27% | **+45%** | −32% | **+33%** |
+
+Its Q4_K_M file stores the 896-wide matrices as Q5_0 (loaded as Q8_0) and the
+output projection as Q8_0, so it moves more bytes per token than the Q4_0
+file. Prompt processing is slower than llama.cpp's on this model (not yet
+looked into; the batch kernel was tuned on 3B shapes). Next-token log-probs on six prompts agree
+with llama.cpp to 0.006 for the top token and 0.035 over the top 10, and 64
+greedy tokens are identical on all six, in both quants.
+
 Other numbers, no llama.cpp comparison (it cannot load these):
 
-- Qwen3.5 kev 0.8B (Q8_0): 1021 tok/s prompt, 106 tok/s generation.
+- Qwen3.5 kev 0.8B (Q8_0): 1086 tok/s prompt, 125 tok/s generation.
 - `POST /v1/systemone`, three questions (3, 2 and 3 options) about one
   ticket on Llama-3.2-3B, `"debias": "full"` (8 option rotations): 0.97 s once
   the "N/A" baselines are cached (1.25 s before batching), 2.2 s on the first
@@ -185,6 +261,22 @@ Other numbers, no llama.cpp comparison (it cannot load these):
   1.5k-token context; the cache takes 56% of the f16 size.
 - Prefix cache: a 1048-token chat prompt that comes back after a different one
   costs 0.8 s instead of 4.3 s (1047 tokens restored from system RAM).
+- Concurrent requests (`serve -c 8192`, streamed `/v1/chat/completions`,
+  greedy, 128 tokens each, prompts of 116–532 tokens seen before):
+
+  | streams | Llama 3.2 3B: total tok/s | per stream | kev 0.8B: total tok/s | per stream |
+  |---:|---:|---:|---:|---:|
+  | 1 | 59 | 59 | 118 | 119 |
+  | 2 | 85 | 43 | 202 | 102 |
+  | 4 | 151 | 39 | 313 | 81 |
+  | 8 | 216 | 28 | 430 | 55 |
+
+  One request at a time (before) gave 58 and 92–108 tok/s in total at every
+  count. Every stream's text matches the same prompt run alone. Four new
+  (uncached) prompts at once: Llama first tokens after 0.3/1.0/2.0/3.3 s
+  (was 0.3/3.1/6.2/9.7), all done in 6.6 s (was 12.0); kev 0.13–1.2 s (was
+  up to 4.4), done in 2.8 s (was 5.5). Prompts are still evaluated one at a
+  time, and the other streams pause while one is.
 
 ## Qwen 4 (35B-A3B)
 
@@ -241,9 +333,13 @@ log-probabilities for comparisons.
 
 - Architectures: `llama`, `qwen2`, `qwen3`, `qwen35`, `qwen4exp` (Qwen 4,
   see above), `phi3`, `gemma3` (text only), `nemotron`, `granitemoe`.
-- Weights: `Q4_K`, `Q6_K`, `Q4_0`, `Q8_0` matrices; `F16`/`BF16`/`F32`
+- Weights: `Q4_K`, `Q6_K`, `Q4_0`, `Q8_0` and `Q5_0` matrices; `F16`/`BF16`/`F32`
   matrices (as f16 or f32); `F32` vectors; `IQ4_NL` for Qwen 4's n-gram
-  table. Split GGUFs (`-00001-of-0000N`).
+  table. Split GGUFs (`-00001-of-0000N`). `Q5_0` is rewritten as `Q8_0` at load, exactly (each weight is
+  d·(q−16), q < 32). `Q4_0`/`Q5_0`/`Q8_0` rows need not be a multiple of 256
+  columns (Qwen2.5 0.5B is 896 wide): the partial last block of each row is
+  stored after the full ones and read by a tail path that pipelines for
+  whole-block matrices compile out (`TAIL` in `shaders/matmul*.comp`).
 - Tokenizers: byte-level BPE (Llama 3, Qwen2/3.5/4, Granite) and SentencePiece.
 
 Anything else is rejected at load time with the reason.
@@ -260,6 +356,54 @@ Anything else is rejected at load time with the reason.
   and token with the activation in an SGPR; it is bound by the latency of those
   scalar loads, so it is specialised on the column count (offsets become
   immediates, freeing SGPRs for loads in flight) and stays at 64 VGPRs.
+  Being arithmetic-bound, its time follows the width it is compiled for, not
+  the tokens used, so it is built in steps of 2 to 16 and of 4 to 32, and a
+  chunk takes the narrowest that holds it.
+- **Few-token kernel.** 2 to 8 tokens (prompt tails, chat follow-ups, decision
+  trees) are still arithmetic-bound on this card: 4 tokens are about 6 VALU
+  operations per weight, which take longer than the weight read. They get
+  their own kernel (`shaders/matmul_small.comp`), built at every width from 2
+  to 8. A workgroup is 2 to 4 waves that split the columns of the same 64 rows
+  and add their sums in LDS, exactly one 256-column block per wave, so there
+  are enough waves without the batch kernel's many column slices and reduce
+  passes, and the waves share one CU's scalar cache for the activations. The
+  wave count is 4 where it divides the blocks, else 3 or 2 (Gemma 3's 2560
+  columns are 10 blocks: 4 waves left half of the last slice idle and made 4
+  tokens slower than the batch kernel). The 8 groups of a block are unrolled
+  for 4-wave workgroups at up to 4 tokens only; 2- and 3-wave workgroups ran
+  5% slower unrolled. Q4_0 is not dequantized: `d * (sum(q * x) - 8 *
+  sum(x))`, with the activation sums computed once per workgroup. ms per eval
+  of N tokens (median of 15), before (batch kernel at width 4, 8, 16) and after
+  (few-token kernel to 8, then the batch kernel at the exact width):
+
+  | N | 2 | 3 | 4 | 5 | 6 | 8 | 12 | 16 |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|
+  | Llama 3.2 3B | 21.3 | 21.6 | 21.9 | 28.5 | 28.8 | 29.4 | 46.7 | 47.7 |
+  | | 17.1 | 18.3 | 19.7 | 21.2 | 23.2 | 26.9 | 39.0 | 47.8 |
+  | Qwen2.5 3B | 20.9 | 21.2 | 21.6 | 28.7 | 28.9 | 29.6 | 46.7 | 47.8 |
+  | | 17.1 | 18.3 | 19.7 | 21.6 | 23.3 | 27.1 | 38.8 | 47.8 |
+  | Phi-3 mini (Q4_0) | 23.9 | 24.2 | 24.5 | 35.0 | 35.4 | 36.0 | 59.0 | 60.3 |
+  | | 17.7 | 18.1 | 19.6 | 22.8 | 25.3 | 31.2 | 47.7 | 60.3 |
+  | Gemma 3 4B | 26.2 | 26.6 | 27.0 | 35.0 | 35.4 | 36.2 | 56.4 | 57.9 |
+  | | 22.2 | 23.8 | 25.7 | 27.5 | 29.6 | 34.0 | 47.4 | 58.1 |
+  | Granite 3.1 3B-A800M (MoE) | 16.9 | 17.9 | 18.4 | 20.0 | 21.1 | 22.0 | 27.2 | 30.9 |
+  | | 16.2 | 17.4 | 18.0 | 19.2 | 20.6 | 21.8 | 26.3 | 30.8 |
+
+  8 tokens still cost 1.6x one: the multiply-adds alone are 8 per weight, and
+  an unrolled 8-token kernel no longer fits the instruction cache. `vulcan
+  matbench <model> --batch --nt N` times every waves-per-workgroup and slice
+  count per matrix, but alone: in a layer q/k/v and gate/up run concurrently,
+  which favours many small workgroups over what wins in isolation (one slice
+  of 8 waves, say), so check a plan end to end before trusting it.
+
+  It adds its sums in a different order than the batch kernel, so results
+  move in the last bits (selftest: relative error ~3e-7 against the CPU, like
+  the batch kernel). Dense models' greedy output stays the same, but a
+  mixture of experts can route a near-tie the other way: on granite a 6-token
+  prompt tail moves layer-0 router logits by 2e-6 and the last layer's by
+  1e-3, and 18 tokens later layer 8's 8th and 9th experts, 1.7e-4 apart,
+  swap, after which the greedy text diverges. With the batch kernel instead
+  the output is bit-identical to before.
 - **Mixture of experts** is routed on the GPU. A prompt batch groups tokens by
   expert so each expert's weights are read once per group.
 - **KV cache** is f16 in VRAM, laid out per attention kernel.
@@ -275,12 +419,44 @@ Anything else is rejected at load time with the reason.
   use it as a tree: evidence, then each question's stem, then its option
   rotations (`Model::eval_tree`). Only the option codes' output rows are
   needed, so their logits are dot products on the CPU.
+- **Batched decoding across requests.** Generation reads every weight once
+  per token whatever the batch, so concurrent streams are decoded as one
+  batch: each step evaluates one token per stream (`Model::eval_step`), and 4
+  tokens cost about what 1 does (Llama 3B: 23 vs 16 ms; kev: 12 vs 8 ms).
+  Each request reserves a contiguous range of the KV cache when it starts:
+  its prompt plus `max_tokens` (minus one: the last token is never
+  evaluated), or the whole context when it sets no limit, so no stream ever
+  gets less than it would alone. The range goes where the cache already
+  holds a useful part of the prompt (16+ tokens), else at the lowest free
+  position (first fit, 64-aligned). A request that does not fit waits; later
+  ones may go ahead only if their limit makes them end before the first
+  waiting one could start anyway (counting every running stream as running
+  to its limit), so it is never delayed. A stream runs in a sequence slot
+  (its recurrent state on hybrid models, and its row of logits); slot 0 is
+  always at position 0, and a stream alone there takes the single-stream
+  path unchanged. A token reaches its range through the branch gaps (the
+  first gap jumps to the range, the second sets the causal count), so flash
+  attention needs no change; the KV store maps the token's own position the
+  same way. A new request's prompt is evaluated on its own, then joins the
+  batch; each stream samples with its own parameters, on its own core.
+  Batching pays from 2 streams on dense models, including those whose FFN
+  is split with the CPU; a mixture of experts (Granite) reads each token's
+  own experts, so 2 streams cost two single-token steps and are run that
+  way, batched from 3. Its batched output can differ from a stream run
+  alone: grouping tokens by expert changes the order of the sums (~2e-3), as
+  in its prompt batches.
 - **Prefix cache.** When a request is about to drop 128 or more cached tokens,
   the KV cache for them is first copied to system RAM; a later prompt that
   shares at least 16 more tokens with a saved prefix than with the live cache
-  gets it copied back over PCIe (tens of ms per 1000 tokens) instead of
-  prefilling it. Least recently used snapshots go first. Not for hybrid
-  (recurrent) models, whose state cannot be truncated.
+  gets it copied back over PCIe (tens of ms per 1000 tokens) into whichever
+  range it runs in, instead of prefilling it; so does a cached range that
+  another request is about to overwrite. Least recently used snapshots go
+  first. A hybrid (recurrent) model's state cannot be truncated, so its
+  snapshots also hold the recurrent state and are restored only whole; each
+  prompt of 65+ new tokens saves one at its last 32-token chunk boundary
+  before its last token, where a repeat (or a chat's next turn) starts. The
+  chunks are the ones evaluated anyway, so it costs only the copy (~2.5 ms
+  for kev).
 - **Fused residual + norm** (`shaders/addnorm.comp`): the sliced matmul's
   partial sums, the residual add and the next RMSNorm/LayerNorm in one
   dispatch, since each barrier-separated stage costs the GPU ~10 µs of idle.
@@ -289,9 +465,13 @@ Anything else is rejected at load time with the reason.
 
 - No tool calls or JSON-schema output (llama-server without `--jinja` has neither).
 
-- One request at a time (first come, first served; no batching across requests), one model resident at a time. Swapping costs the load
-  time: 2–6 s from the page cache, disk speed otherwise (~20 s per 2 GB from
-  the USB Seagate).
+- Generations run side by side up to `--parallel` (default 8), as long as
+  each fits its prompt plus `max_tokens` (`num_predict`) in the context
+  beside the others (`-c`); one that does not fit, or sets no limit (it
+  reserves the whole context, as it may use it alone), waits for room. A new
+  prompt is evaluated while the others pause. Decisions run alone. One model
+  is resident at a time. Swapping costs the load time: 2–6 s from the page
+  cache, disk speed otherwise (~20 s per 2 GB from the USB Seagate).
 - The server has no authentication. It rejects browser requests from non-local
   origins; keep it bound to localhost.
 - Output matches llama.cpp token for token on the test prompts, except where two

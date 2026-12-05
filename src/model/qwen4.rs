@@ -428,7 +428,7 @@ impl Model {
             "Qwen 4 contexts beyond {DENSE_LIMIT} tokens need sparse attention, which is not implemented yet"
         );
         let t_in = std::time::Instant::now();
-        self.write_inputs(tokens, &[])?;
+        self.write_inputs(tokens, pos0, &[], &[0])?;
         let q = self.q4.as_ref().unwrap();
         q.ple_rows(&self.gguf, &self.history, tokens)?;
         if let Some(c) = &q.cache {
@@ -479,7 +479,7 @@ impl Model {
                 None => self.hc_norm(&mut r, mode, &s.tmp, &q.inj_f, &l.attn_norm.w, n, false),
             }
             self.hc_mix(&mut r, &ql.attn, &q.inj_a, n);
-            let wo = self.record_mixer(&mut r, l, il, n, pos0);
+            let wo = self.record_mixer(&mut r, l, il, n, pos0, pos0 + n, 1, n);
             self.matmuls(&mut r, &[(wo, s.ao.all(), &s.tmp)], n);
             self.hc_norm(&mut r, 1, &s.tmp, &q.inj_a, &l.ffn_norm.w, n, false);
             self.hc_mix(&mut r, &ql.ffn, &q.inj_f, n);

@@ -1,0 +1,12 @@
+The lighthouse at the end of the harbour wall was built in 1874 from granite quarried on the island itself. Its keeper, a widower named Thomas Hale, kept a log in which he wrote the weather twice a day, the ships that passed, and the price of lamp oil, which rose from eleven pence a gallon to fourteen over the twenty-two years he served. When the light was converted to electricity in 1931, the log went to the county archive, where it was read by almost no one until a student counting storms found that the winters of the 1880s had been, on average, three days shorter than those of the decade before.
+
+Measuring things carefully is rarely glamorous. A thermometer read at the same hour every morning, a tide gauge checked against a painted mark, a clock wound on Sundays: each is a small promise kept, and the value of the record grows with every year that nobody breaks it. Most of what we know about the climate of the nineteenth century comes from people like Hale, who had no idea anyone would care.
+
+def mean(values):
+    total = 0.0
+    for v in values:
+        total += v
+    return total / len(values)
+
+Q: If a ship passes every 40 minutes, how many pass in a 6-hour watch?
+A: 6 hours is 360 minutes, and 360 / 40 = 9, so nine ships pass.

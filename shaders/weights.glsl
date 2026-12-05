@@ -50,7 +50,11 @@ vec4 bytes4(uint v) {
 uint record_size() { return FMT == 1u ? 14u : (FMT == 3u ? 17u : (FMT == 4u ? 32u : (FMT == 5u ? 64u : 9u))); }
 
 // `base`: uvec4 index of this lane's record; `b`: block (256 columns) index.
-#define BLOCK_DOT(base, b) { \
+#define BLOCK_DOT(base, b) BLOCK_DOT_N(base, b, 8u)
+
+// Only the first `nsub` 32-column groups of the block: a row's partial last
+// block (Q4_0 and Q8_0 only; K-quant rows are whole blocks).
+#define BLOCK_DOT_N(base, b, nsub) { \
     if (FMT == 0u) { \
         uvec4 h = WBUF[base]; \
         vec2 dm = unpackHalf2x16(h.x); \
@@ -84,7 +88,7 @@ uint record_size() { return FMT == 1u ? 14u : (FMT == 3u ? 17u : (FMT == 4u ? 32
         } \
     } else if (FMT == 2u) { \
         uvec4 h = WBUF[base]; \
-        for (uint j = 0; j < 8u; j++) { \
+        for (uint j = 0; j < nsub; j++) { \
             uvec4 n = WBUF[base + (1u + j) * 64u]; \
             vec2 pair = unpackHalf2x16(h[j / 2u]); \
             float d = (j & 1u) == 0u ? pair.x : pair.y; \
@@ -111,7 +115,7 @@ uint record_size() { return FMT == 1u ? 14u : (FMT == 3u ? 17u : (FMT == 4u ? 32
         } \
     } else { \
         uvec4 h = WBUF[base]; \
-        for (uint j = 0; j < 8u; j++) { \
+        for (uint j = 0; j < nsub; j++) { \
             uvec4 n0 = WBUF[base + (1u + 2u * j) * 64u]; \
             uvec4 n1 = WBUF[base + (2u + 2u * j) * 64u]; \
             vec2 pair = unpackHalf2x16(h[j / 2u]); \
