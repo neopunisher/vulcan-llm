@@ -18,7 +18,7 @@ use std::time::Instant;
 
 /// Default for `--write --tol`. Measured on nine models: repeat runs are bit
 /// for bit identical; equivalent paths with other summation orders move dense
-/// models' logits by up to 1.9e-2 (VULCAN_NO_FUSE_STORE 7.5e-3, the decode
+/// models' logits by up to 1.9e-2 (Q/K/V summed before the store 7.5e-3, the decode
 /// kernels in place of the batch ones 1.9e-2 on Qwen3); deliberate bugs (norm
 /// eps, a dropped flash-attention key, a RoPE angle) by 0.12 to 11. Granite MoE
 /// is the exception: a reordered sum can flip a near-tied expert choice and

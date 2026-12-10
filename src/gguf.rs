@@ -180,7 +180,6 @@ pub struct Gguf {
     pub meta: HashMap<String, Value>,
     pub tensors: Vec<TensorInfo>,
     by_name: HashMap<String, usize>,
-    kv_end: usize,
     /// one per file: a model split by llama-gguf-split has several
     parts: Vec<Part>,
 }
@@ -247,7 +246,7 @@ impl Gguf {
     /// Open a GGUF file. The first file of a split model (`*-00001-of-0000N.gguf`)
     /// brings in the others, and their tensors are listed as one model.
     pub fn open(path: &Path) -> Result<Self> {
-        let (meta, mut tensors, kv_end, part) = Self::open_one(path, 0)?;
+        let (meta, mut tensors, part) = Self::open_one(path, 0)?;
         let mut parts = vec![part];
         let n_split = meta.get("split.count").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
         if n_split > 1 {
@@ -256,7 +255,7 @@ impl Gguf {
             let stem = name.strip_suffix(&tag).with_context(|| format!("{name}: a split model must be opened by its first file (*{tag})"))?;
             for i in 2..=n_split {
                 let p = path.with_file_name(format!("{stem}-{i:05}-of-{n_split:05}.gguf"));
-                let (_, t, _, part) = Self::open_one(&p, i - 1)?;
+                let (_, t, part) = Self::open_one(&p, i - 1)?;
                 tensors.extend(t);
                 parts.push(part);
             }
@@ -266,11 +265,11 @@ impl Gguf {
             }
         }
         let by_name = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
-        Ok(Self { meta, tensors, by_name, kv_end, parts })
+        Ok(Self { meta, tensors, by_name, parts })
     }
 
     #[allow(clippy::type_complexity)]
-    fn open_one(path: &Path, index: usize) -> Result<(HashMap<String, Value>, Vec<TensorInfo>, usize, Part)> {
+    fn open_one(path: &Path, index: usize) -> Result<(HashMap<String, Value>, Vec<TensorInfo>, Part)> {
         let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let map = unsafe { Mmap::map(&f)? };
         let mut c = Cursor { b: &map, p: 0 };
@@ -289,7 +288,6 @@ impl Gguf {
             let t = c.u32()?;
             meta.insert(k, c.value(t)?);
         }
-        let kv_end = c.p;
         let mut tensors = Vec::with_capacity(n_tensors);
         for _ in 0..n_tensors {
             let name = c.string()?;
@@ -310,15 +308,7 @@ impl Gguf {
         if let Some(t) = tensors.iter().max_by_key(|t| t.offset) {
             ensure!(data_start + t.offset as usize + t.n_bytes() <= map.len(), "{}: file is truncated", path.display());
         }
-        Ok((meta, tensors, kv_end, Part { map, file: f, data_start }))
-    }
-
-    /// The key/value section as stored (between the 24-byte header and the tensor infos).
-    pub fn raw_kv(&self) -> &[u8] {
-        &self.parts[0].map[24..self.kv_end]
-    }
-    pub fn alignment(&self) -> usize {
-        self.meta.get("general.alignment").and_then(|v| v.as_u64()).unwrap_or(32) as usize
+        Ok((meta, tensors, Part { map, file: f, data_start }))
     }
 
     pub fn get(&self, k: &str) -> Option<&Value> {

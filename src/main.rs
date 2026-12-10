@@ -5,12 +5,9 @@ mod engine;
 mod gguf;
 mod golden;
 mod kev;
-mod lfm2;
 mod model;
 mod moe_cpu;
-mod qwen35;
 mod repack;
-mod requant;
 mod sampler;
 mod server;
 mod tokenizer;
@@ -144,8 +141,6 @@ enum Cmd {
         #[arg(long, default_value_t = model::N_BATCH)]
         nt: usize,
     },
-    /// Rewrite a GGUF with its 2-D Q4_K / Q6_K / Q4_0 matrices as Q8_0 (for testing the Q8_0 kernel)
-    Requant { input: PathBuf, output: PathBuf },
     /// Print token ids
     Tokenize { model: String, text: String },
     /// Teacher-forced top-5 log-probabilities after the prompt and after each
@@ -240,12 +235,6 @@ enum Cmd {
         #[arg(short, default_value_t = 10)]
         k: usize,
     },
-    /// Qwen3.5 reference decoder on the CPU: top, gen
-    #[command(hide = true)]
-    Qwen35 { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
-    /// LFM2 decision models on the CPU: selftest, top, decide (see docs/lfm2-notes.md)
-    #[command(hide = true)]
-    Lfm2 { #[arg(trailing_var_arg = true, allow_hyphen_values = true)] args: Vec<String> },
 }
 
 fn resolve(model: &str) -> Result<PathBuf> {
@@ -634,9 +623,6 @@ fn main() -> Result<()> {
             println!("{}", serde_json::json!({"tokens": tokens, "top": top}));
             Ok(())
         }
-        Cmd::Lfm2 { args } => lfm2::cli(&args),
-        Cmd::Qwen35 { args } => qwen35::cli(&args),
-        Cmd::Requant { input, output } => requant::requant(&input, &output),
         Cmd::KvCmp { m, file, n } => kv_cmp(m, &file, n),
         Cmd::Logprobs { m, prompt, force, streams } => {
             let mut eng = load(&m, streams)?;

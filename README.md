@@ -98,65 +98,11 @@ at start. With a Qwen3.5 decision GGUF from the Ollama registry (`kev:0.8b-q8_0`
 under `$VULCAN_MODELS`), `/v1/systemone` uses the model's own readout instead
 of option codes: kev's pointer head over `<|box_end|>` and `<|fim_suffix|>`
 hidden states (`src/kev.rs`), with no debiasing. Qwen3.5 runs on the GPU
-(`conv`, `delta` shaders; Q8_0 weights); `vulcan qwen35 cmp <model> <text>`
-checks it against the CPU decoder in `src/qwen35.rs`.
+(`conv`, `delta` shaders; Q8_0 weights).
 
 Not done: the probe weights of cev's adapter (no hidden-state access),
 images and audio, more than 26 options, and the Qwen3.5 / LFM2 decision models
 (`nimble-v3`, `kev`, `d3`, `d1`, ...) that need new architectures.
-
-## Small-model testbed
-
-Four independent copies of Llama 3.2 1B Instruct (Q4_K_M, quantized from the
-f16 GGUF with llama.cpp's `llama-quantize`), each its own `vulcan serve`
-process with its own KV cache and prefix cache, for cache-invalidation
-experiments. `scripts/testbed.sh` starts them and
-`scripts/vulcan-testbed.service` runs it under systemd --user:
-
-| Copy | Address |
-|---|---|
-| 1 | `http://127.0.0.1:18101` |
-| 2 | `http://127.0.0.1:18102` |
-| 3 | `http://127.0.0.1:18103` |
-| 4 | `http://127.0.0.1:18104` |
-
-Each serves the full API above (alias `small`): `/v1/chat/completions`,
-`/api/generate`, `/api/ps`, `/health`, and so on. The usage block's
-`prompt_tokens_details.cached_tokens` says how much of a prompt came from
-the cache.
-
-```bash
-curl -s 127.0.0.1:18101/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"Say hi."}],"max_tokens":16,"temperature":0}'
-```
-
-```bash
-systemctl --user stop vulcan-testbed.service     # stop all four
-systemctl --user start vulcan-testbed.service    # start (after llama-server, see below)
-journalctl --user -u vulcan-testbed.service -f   # logs
-```
-
-Install: `install -m 755 target/release/vulcan ~/.local/bin/vulcan-testbed`
-and `cp scripts/vulcan-testbed.service ~/.config/systemd/user/`, then
-`systemctl --user daemon-reload`. Environment variables (`TESTBED_MODEL`,
-`TESTBED_PORTS`, `TESTBED_ARGS`, default `-c 2048 --kv q8`, and
-`TESTBED_VRAM`) change the model, ports, serve flags and VRAM per copy.
-
-VRAM: each copy splits what is free when it starts. Beside `llama-server`
-(Llama 3.2 3B at 8192 context, ~2.9 GB) that is ~234 MiB each, so most of
-each copy's weights sit in system RAM and part of its FFN runs on the CPU:
-21 tok/s for one copy alone, 6.6 tok/s each with all four generating. On a
-card to itself, all four fit in VRAM (869 MiB each with f16 KV, 841 MiB with
-q8; a fifth spills). There one copy runs at 125 tok/s, and four at once at
-about 33.7 tok/s each, 134 tok/s combined. They take turns on the GPU and
-each reads its own weights, so combined throughput is only 7% above a single
-copy. Benchmarks that need the whole card stop both services inside the GPU
-lock and start `llama-server` first, then the testbed, when done.
-
-Llama 3.2 1B (117 tok/s generation, 965 prompt) was faster than Qwen2.5 1.5B
-(96 / 706) in either quant. Qwen2.5 0.5B did not load when the testbed was
-chosen (its 896-wide rows are not whole 256-column blocks); it does now, see
-Speed.
 
 ## Golden logits
 
@@ -168,9 +114,8 @@ cargo build --release
 scripts/golden.sh            # one PASS/FAIL line per model, non-zero exit on any failure
 ```
 
-It needs the card to itself (stop `llama-server` and the testbed, inside the
-GPU lock). For every `tests/golden/<model>.json` it teacher-forces the first
-256 tokens of `tests/golden/passage.txt`: 140 as one batched prefill (the
+It needs the card to itself (stop `vulcan.service` inside the GPU lock). For
+every `tests/golden/<model>.json` it teacher-forces the first 256 tokens of `tests/golden/passage.txt`: 140 as one batched prefill (the
 batch kernels), 116 one token at a time (single-token matmuls, the fused QKV
 store, flash-decode splits). A model fails when any of the golden's top-8
 logits at any position moves by more than the tolerance, or the top-1 token
@@ -190,7 +135,7 @@ on this card:
 | | max \|Δlogit\| |
 |---|---|
 | repeat run | 0 (bit for bit, all nine, Granite too) |
-| `VULCAN_NO_FUSE_STORE=1` (same math, other order) | 0, Qwen2.5 7.5e-3 |
+| Q/K/V summed before the store, not in it (same math, other order; that A/B switch is gone) | 0, Qwen2.5 7.5e-3 |
 | `--check --prefill 1`: decode kernels where the golden has batch ones | 2.3e-3 to 1.9e-2 (Qwen3); Granite 0.35 |
 | bug: norm eps ×10 | 0.50 to 1.9, FAIL (4 of 6 tried); Gemma 3, Qwen2.5 (eps 1e-6) 1.1e-2, pass |
 | bug: a flash-decode split drops one key | 0.12 to 9.3, FAIL (6 of 6 tried) |

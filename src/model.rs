@@ -196,9 +196,6 @@ struct Kernels {
     /// (waves per GQA group, kernel) for each divisor of the group size
     flash: Vec<(usize, Kernel)>,
     flash_combine: Kernel,
-    /// decode gate/up/activation in one pass, [format][silu, gelu]. Opt-in (VULCAN_GLU=1):
-    /// it measured 0-2.5% slower than two matmuls + elementwise on the R9 380.
-    glu: Vec<[Kernel; 2]>,
     /// hybrid models only: causal conv, delta rule, query/gate split
     conv: Option<Kernel>,
     delta: Option<Kernel>,
@@ -255,8 +252,6 @@ pub struct Model {
     pub gpu: Gpu,
     pub hp: Arch,
     kv_q8: bool,
-    /// VULCAN_NO_FUSE_STORE: separate reduce / bias passes before the RoPE store (for A/B)
-    no_fuse_store: bool,
     pub n_ctx: usize,
     pub name: String,
     pub gguf: Gguf,
@@ -802,14 +797,6 @@ impl Model {
                 })
                 .collect::<Result<_>>()?,
             flash_combine: gpu.kernel("flash_combine", spv!("flash_combine"), 3, &[hd as u32])?,
-            glu: if std::env::var_os("VULCAN_GLU").is_none() {
-                Vec::new()
-            } else {
-                [Fmt::Q4K, Fmt::Q6K, Fmt::Q40, Fmt::Q80]
-                    .into_iter()
-                    .map(|f| Ok([gpu.kernel("matmul_glu", spv!("matmul_glu"), 4, &[f as u32, 0])?, gpu.kernel("matmul_glu", spv!("matmul_glu"), 4, &[f as u32, 1])?]))
-                    .collect::<Result<_>>()?
-            },
             conv: optional(hp.ssm.is_some(), "conv", spv!("conv"), 4, &[hp.ssm.map_or(4, |m| m.conv_k as u32)])?,
             delta: optional(hp.ssm.is_some(), "delta_rule", spv!("delta"), 10, &[(hp.family == Family::Qwen4) as u32, (hp.family == Family::Qwen4) as u32, DELTA_ROWS])?,
             qsplit: optional(hp.attn_gate, "qsplit", spv!("qsplit"), 3, &[])?,
@@ -1182,7 +1169,6 @@ impl Model {
             fence_par,
             history: Vec::new(),
             kv_q8: opts.kv_q8,
-            no_fuse_store: std::env::var_os("VULCAN_NO_FUSE_STORE").is_some(),
             n_slots,
             seq_limit,
             bases: vec![0; n_slots],
@@ -1924,26 +1910,6 @@ impl Model {
         let s = &self.s;
         let hn = s.hn.all();
         let gelu = self.hp.ffn == Ffn::GeluGate;
-        // one token, both matrices unsliced and alike: gate, up and the
-        // activation in one dispatch, no round trip through s.gate / s.up
-        // (matmul_glu.comp has no partial-block path)
-        if n == 1
-            && !self.k.glu.is_empty()
-            && gate.fmt == up.fmt
-            && gate.rows == up.rows
-            && gate.cols == up.cols
-            && plan(gate.fmt, gate.rows, gate.cols, 1).slices == 1
-            && repack::tail(gate.cols) == 0
-        {
-            r.dispatch(
-                &self.k.glu[gate.fmt as usize][gelu as usize],
-                &[gate.buf.all(), up.buf.all(), hn, s.mid.all()],
-                &[(gate.cols / repack::BLOCK) as u32, gate.rows as u32],
-                [gate.rows.div_ceil(repack::TILE) as u32, 1, 1],
-            );
-            r.barrier();
-            return self.matmul_into(r, down, s.mid.all(), n, dst);
-        }
         self.matmuls(r, &[(gate, hn, &s.gate), (up, hn, &s.up)], n);
         let mode = if gelu { 3 } else { 1 };
         self.elt(r, mode, &s.gate, &s.up, &s.mid, n * gate.rows, (0, 0.0));
@@ -2038,7 +2004,7 @@ impl Model {
             let rope = s.rope.at((table * N_BATCH * hp.rope_dim * 4) as u64);
             // Decode only: prefill slices Q/K/V many ways, and summing them
             // per head here measured ~1% slower than the parallel reduce.
-            if n == 1 && !hp.attn_gate && aw.qk_norm.is_none() && !self.no_fuse_store {
+            if n == 1 && !hp.attn_gate && aw.qk_norm.is_none() {
                 // Q, K, V partials stay in part; the store kernel sums the
                 // slices, adds the bias, rotates and writes the cache.
                 let nt = WIDTHS[WIDTHS.iter().position(|&w| w >= n).expect("chunk larger than N_BATCH")];
